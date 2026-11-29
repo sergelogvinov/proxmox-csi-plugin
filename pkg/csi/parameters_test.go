@@ -335,6 +335,22 @@ func Test_MergeMap(t *testing.T) {
 			},
 		},
 		{
+			msg: "IOPS and MBps params",
+			storage: csi.ModifyVolumeParameters{
+				Iops:      new(100),
+				SpeedMbps: new(50),
+			},
+			params: map[string]string{
+				"storage":  "lvm",
+				"diskIOPS": "10",
+			},
+			expected: map[string]string{
+				"diskIOPS": "100",
+				"diskMBps": "50",
+				"storage":  "lvm",
+			},
+		},
+		{
 			msg:     "Resize param",
 			storage: csi.ModifyVolumeParameters{},
 			params: map[string]string{

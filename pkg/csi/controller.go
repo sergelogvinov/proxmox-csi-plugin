@@ -571,11 +571,6 @@ func (d *ControllerService) ControllerPublishVolume(ctx context.Context, request
 		return nil, status.Error(codes.InvalidArgument, "VolumeCapability must be provided")
 	}
 
-	params, err := ExtractParameters(request.GetVolumeContext())
-	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
-	}
-
 	vol, err := volume.NewVolumeFromVolumeID(request.GetVolumeId())
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
@@ -587,6 +582,20 @@ func (d *ControllerService) ControllerPublishVolume(ctx context.Context, request
 
 		return nil, status.Error(codes.Internal, err.Error())
 	}
+
+	paramsVAC, err := d.getCurrentVolumeAttributesClassParameters(ctx, vol, request.GetVolumeId())
+	if err != nil {
+		klog.ErrorS(err, "ControllerPublishVolume: failed to get volume attributes class parameters", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
+
+		return nil, err
+	}
+
+	params, err := ExtractParameters(paramsVAC.MergeMap(request.GetVolumeContext()))
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+
+	klog.V(5).InfoS("ControllerPublishVolume: parameters", "parameters", params, "modifyParameters", paramsVAC)
 
 	// Temporary workaround for unsafe mount, better to use a VolumeAttributesClass resource
 	// It should be removed in the future, use backup=true/false in the volume attributes instead
@@ -1177,6 +1186,44 @@ func (d *ControllerService) getVMIDbyNode(ctx context.Context, nodeName string) 
 	}
 
 	return id, "", nil
+}
+
+// getCurrentVolumeAttributesClassParameters returns the parameters of the current VolumeAttributesClass of the volume.
+// It is read from the PersistentVolume, external-provisioner and external-resizer set it there only after
+// CreateVolume or ControllerModifyVolume succeed. The class in the PersistentVolumeClaim spec may be pending or infeasible.
+func (d *ControllerService) getCurrentVolumeAttributesClassParameters(ctx context.Context, vol *volume.Volume, volumeID string) (ModifyVolumeParameters, error) {
+	if vol.PV() == "" {
+		return ModifyVolumeParameters{}, nil
+	}
+
+	pv, err := d.kclient.CoreV1().PersistentVolumes().Get(ctx, vol.PV(), metav1.GetOptions{})
+	if err != nil {
+		if k8serrors.IsNotFound(err) {
+			return ModifyVolumeParameters{}, nil
+		}
+
+		return ModifyVolumeParameters{}, status.Error(codes.Internal, err.Error())
+	}
+
+	if pv.Spec.CSI == nil || pv.Spec.CSI.VolumeHandle != volumeID || pv.Spec.VolumeAttributesClassName == nil {
+		return ModifyVolumeParameters{}, nil
+	}
+
+	vac, err := d.kclient.StorageV1().VolumeAttributesClasses().Get(ctx, *pv.Spec.VolumeAttributesClassName, metav1.GetOptions{})
+	if err != nil {
+		if k8serrors.IsNotFound(err) {
+			return ModifyVolumeParameters{}, nil
+		}
+
+		return ModifyVolumeParameters{}, status.Error(codes.Internal, err.Error())
+	}
+
+	params, err := ExtractModifyVolumeParameters(vac.Parameters)
+	if err != nil {
+		return ModifyVolumeParameters{}, status.Error(codes.InvalidArgument, err.Error())
+	}
+
+	return params, nil
 }
 
 func (d *ControllerService) checkVolume(ctx context.Context, vol *volume.Volume) (int64, error) {
