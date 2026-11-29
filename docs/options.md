@@ -97,6 +97,9 @@ parameters:
   replicateZones: "rnd-1,rnd-2"
 ```
 
+The current `VolumeAttributesClass` of the volume is applied again each time the volume is attached.
+Set `backup` and `discard` explicitly in every class: if the volume was created with a class, values of that first class are kept for these two parameters when a later class omits them.
+
 ## Parameters:
 
 * `node-stage-secret-name`/`node-expand-secret-name`,  `node-stage-secret-namespace`/`node-expand-secret-namespace` - Refer to the name and namespace of the Secret object in the Kubernetes API. The secrets key name is `encryption-passphrase`. [Official documentation](https://kubernetes-csi.github.io/docs/secrets-and-credentials-storage-class.html)

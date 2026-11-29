@@ -19,6 +19,7 @@ package csi_test
 import (
 	"fmt"
 	"maps"
+	"strconv"
 	"testing"
 
 	proto "github.com/container-storage-interface/spec/lib/go/csi"
@@ -710,6 +711,108 @@ func (ts *configuredTestSuite) TestControllerPublishVolumeError() {
 				ts.Require().Error(err)
 				ts.Require().Equal(testCase.expectedError, err)
 			}
+		})
+	}
+}
+
+func (ts *configuredTestSuite) TestControllerPublishVolumeAttributesClass() {
+	volCap := &proto.VolumeCapability{
+		AccessMode: &proto.VolumeCapability_AccessMode{
+			Mode: proto.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
+		},
+		AccessType: &proto.VolumeCapability_Mount{
+			Mount: &proto.VolumeCapability_MountVolume{
+				FsType: "ext4",
+			},
+		},
+	}
+
+	create := func(name string) *proto.CreateVolumeResponse {
+		resp, err := ts.s.CreateVolume(ts.T().Context(), &proto.CreateVolumeRequest{
+			Name:               name,
+			Parameters:         map[string]string{csi.StorageIDKey: "local-lvm"},
+			MutableParameters:  map[string]string{csi.StorageDiskIOPSKey: "100"},
+			VolumeCapabilities: []*proto.VolumeCapability{volCap},
+			CapacityRange:      &proto.CapacityRange{RequiredBytes: 1},
+			AccessibilityRequirements: &proto.TopologyRequirement{
+				Preferred: []*proto.Topology{
+					{
+						Segments: map[string]string{
+							corev1.LabelTopologyRegion: "cluster-1",
+							corev1.LabelTopologyZone:   "pve-1",
+						},
+					},
+				},
+			},
+		})
+		ts.Require().NoError(err)
+
+		return resp
+	}
+
+	// Both volumes are created with a 100 IOPS class. The PV of the second one
+	// now refers to a class without limits, the first limit must not survive.
+	created := create("pvc-iops")
+	switched := create("pvc-iops-switched")
+
+	tests := []struct {
+		msg            string
+		volumeID       string
+		volumeContext  map[string]string
+		expectedBackup bool
+		expectedIOPS   *int
+	}{
+		{
+			msg:            "VolumeAttributesClassAtCreate",
+			volumeID:       created.GetVolume().GetVolumeId(),
+			volumeContext:  created.GetVolume().GetVolumeContext(),
+			expectedBackup: false,
+			expectedIOPS:   new(100),
+		},
+		{
+			msg:            "VolumeAttributesClassAfterCreate",
+			volumeID:       "cluster-1/pve-1/local-lvm/vm-9999-pvc-vac",
+			volumeContext:  map[string]string{csi.StorageIDKey: "local-lvm", "backup": "1"},
+			expectedBackup: false,
+		},
+		{
+			msg:            "VolumeAttributesClassChangedAfterCreate",
+			volumeID:       switched.GetVolume().GetVolumeId(),
+			volumeContext:  switched.GetVolume().GetVolumeContext(),
+			expectedBackup: false,
+		},
+		{
+			msg:            "VolumeAttributesClassNotFound",
+			volumeID:       "cluster-1/pve-1/local-lvm/vm-9999-pvc-vac-missing",
+			volumeContext:  map[string]string{csi.StorageIDKey: "local-lvm", "backup": "1"},
+			expectedBackup: true,
+		},
+		{
+			msg:            "NoVolumeAttributesClass",
+			volumeID:       "cluster-1/pve-1/local-lvm/vm-9999-pvc-novac",
+			volumeContext:  map[string]string{csi.StorageIDKey: "local-lvm", "backup": "1"},
+			expectedBackup: true,
+		},
+	}
+
+	for _, testCase := range tests {
+		ts.Run(fmt.Sprint(testCase.msg), func() {
+			resp, err := ts.s.ControllerPublishVolume(ts.T().Context(), &proto.ControllerPublishVolumeRequest{
+				NodeId:           "cluster-1-node-1",
+				VolumeId:         testCase.volumeID,
+				VolumeCapability: volCap,
+				VolumeContext:    testCase.volumeContext,
+			})
+			ts.Require().NoError(err)
+
+			lun, err := strconv.Atoi(resp.GetPublishContext()["lun"])
+			ts.Require().NoError(err)
+
+			drive := ts.currentConfig().SCSI[lun]
+			ts.Require().NotNil(drive.Backup)
+			ts.Require().Equal(testCase.expectedBackup, *drive.Backup)
+			ts.Require().Equal(testCase.expectedIOPS, drive.IOPSRD)
+			ts.Require().Equal(testCase.expectedIOPS, drive.IOPSWR)
 		})
 	}
 }
