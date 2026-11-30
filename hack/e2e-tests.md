@@ -90,3 +90,7 @@ Run the statefulset, wait for it to be running and exec into the proxmox-csi-plu
 ```bash
 echo -n "1f03928033dda2e4fd347e44266cfbc" | kube -n csi-proxmox exec -ti proxmox-csi-plugin-node-srm6v -- /sbin/cryptsetup luksOpen --debug --test-passphrase -v /dev/sdb --key-file=-
 ```
+
+### VM snapshots
+
+`make e2e-vmsnapshot` needs `E2E_PROXMOX_CONFIG`, and `E2E_STORAGECLASSES` with one class on local LVM-thin storage and one on another storage type, such as `lvm` or `zfs`. The `lvmthin` subtest takes the first class on LVM-thin and skips without one. The `refused` subtest takes a class on another type.

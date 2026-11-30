@@ -2,14 +2,14 @@
 
 Proxmox VE does not support volume snapshots natively. However, the Proxmox CSI Driver provides a way to create and manage volume snapshots using Kubernetes `VolumeSnapshot` resources.
 
-`Warning`: Note this is `experimental` feature and requires root access to Proxmox API (root@pam). All parameters and features may change in future releases.
+`Warning`: Note this is `experimental` feature and requires root access to Proxmox API (root@pam) for copy snapshots. All parameters and features may change in future releases.
 
-The snapshot created using this method is a full copy of the original volume, not a delta snapshot. This means that the snapshot will consume the same amount of storage as the original volume.
+A copy snapshot is a full copy of the original volume, not a delta snapshot. This means that it will consume the same amount of storage as the original volume.
 
 ## Prerequirements
 
 Update your Proxmox CSI Driver configuration to include all clusters where you want to enable volume snapshot support.
-Make sure to use the `root@pam` account for this feature to function properly.
+Make sure to use the `root@pam` account for copy snapshots to function properly.
 
 ```yaml
 clusters:
@@ -38,6 +38,7 @@ deletionPolicy: Delete
 ### Parameters:
 
 * `zone`: (Optional) Specify the zone name to create snapshots within a specific availability zone. If not specified, the snapshot will be created in the same zone as the source volume.
+* `snapshotType`: (Optional) `copy` (default) takes a full copy of the volume. `vm` takes a snapshot in Proxmox VE, see [VM snapshots](#vm-snapshots-alpha).
 
 ### DeletionPolicy
 
@@ -124,3 +125,26 @@ spec:
     requests:
       storage: 55Gi
 ```
+
+## VM snapshots (alpha)
+
+Set `snapshotType: vm` in the VolumeSnapshotClass parameters:
+
+```yaml
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: proxmox-vm
+parameters:
+  snapshotType: vm
+driver: csi.proxmox.sinextra.dev
+deletionPolicy: Delete
+```
+
+These snapshots need no root login, only the role with `VM.Snapshot` from the [install guide](install.md). They work on local LVM-thin storage, the one storage they are tested on. Other storage is refused. The `zone` parameter is not supported.
+
+A snapshot is crash-consistent: the guest is not asked to flush its writes first.
+
+Each node gets a stopped VM `csi-snapshots-<node>`, whose Snapshots tab lists the node's snapshots. A restore is a full copy of a snapshot into a stopped VM named after the new PersistentVolume, which owns the disk. A restored volume stays on the snapshot's node. A restore into a larger PVC is resized, as for copy snapshots. A volume with VM snapshots is not deleted until they are deleted, and `pvecsictl migrate` refuses a restored volume and a volume with VM snapshots.
+
+In this alpha, do not remove, roll back, rename or start these VMs, or add disks to them, in the Proxmox VE interface. Delete every VolumeSnapshot of this type before you remove the plugin. Where the class retains them, set the deletionPolicy of each VolumeSnapshotContent to Delete first.

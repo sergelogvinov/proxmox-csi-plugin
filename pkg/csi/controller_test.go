@@ -461,6 +461,56 @@ func (ts *configuredTestSuite) TestCreateVolume() {
 			},
 		},
 		{
+			msg: "RestoreVMSnapshotReplicate",
+			request: &proto.CreateVolumeRequest{
+				Name:               "pvc-restore",
+				Parameters:         map[string]string{"storage": "local-lvm", "replicate": "1"},
+				VolumeCapabilities: []*proto.VolumeCapability{volcap},
+				CapacityRange:      volsize,
+				AccessibilityRequirements: &proto.TopologyRequirement{
+					Preferred: []*proto.Topology{
+						{
+							Segments: map[string]string{
+								corev1.LabelTopologyRegion: "cluster-1",
+								corev1.LabelTopologyZone:   "pve-1",
+							},
+						},
+					},
+				},
+				VolumeContentSource: &proto.VolumeContentSource{
+					Type: &proto.VolumeContentSource_Snapshot{
+						Snapshot: &proto.VolumeContentSource_SnapshotSource{SnapshotId: "cluster-1/pve-1/local-lvm/vm-10000@csi-0123456789abcdef"},
+					},
+				},
+			},
+			expectedError: status.Error(codes.InvalidArgument, "parameter replicate is not supported by restores of vm snapshots"),
+		},
+		{
+			msg: "RestoreVMSnapshotOtherZone",
+			request: &proto.CreateVolumeRequest{
+				Name:               "pvc-restore",
+				Parameters:         volParam,
+				VolumeCapabilities: []*proto.VolumeCapability{volcap},
+				CapacityRange:      volsize,
+				AccessibilityRequirements: &proto.TopologyRequirement{
+					Preferred: []*proto.Topology{
+						{
+							Segments: map[string]string{
+								corev1.LabelTopologyRegion: "cluster-1",
+								corev1.LabelTopologyZone:   "pve-2",
+							},
+						},
+					},
+				},
+				VolumeContentSource: &proto.VolumeContentSource{
+					Type: &proto.VolumeContentSource_Snapshot{
+						Snapshot: &proto.VolumeContentSource_SnapshotSource{SnapshotId: "cluster-1/pve-1/local-lvm/vm-10000@csi-0123456789abcdef"},
+					},
+				},
+			},
+			expectedError: status.Error(codes.InvalidArgument, "snapshot cluster-1/pve-1/local-lvm/vm-10000@csi-0123456789abcdef is on node pve-1, not on pve-2"),
+		},
+		{
 			msg: "CreateVolume",
 			request: &proto.CreateVolumeRequest{
 				Name:               "pvc-123",
@@ -557,6 +607,13 @@ func (ts *configuredTestSuite) TestDeleteVolume() {
 			msg: "DeleteVolume",
 			request: &proto.DeleteVolumeRequest{
 				VolumeId: "cluster-1/pve-1/local-lvm/vm-9999-pvc-123",
+			},
+			expected: &proto.DeleteVolumeResponse{},
+		},
+		{
+			msg: "RestoredVolumeNonExist",
+			request: &proto.DeleteVolumeRequest{
+				VolumeId: "cluster-1/pve-1/local-lvm/vm-99999-disk-0@restored-pvc-none",
 			},
 			expected: &proto.DeleteVolumeResponse{},
 		},
@@ -948,6 +1005,33 @@ func (ts *configuredTestSuite) TestCreateSnapshot() {
 			},
 			expectedError: status.Error(codes.Internal, "storage type rbd(ceph) does not support snapshot"),
 		},
+		{
+			msg: "SnapshotTypeUnknown",
+			request: &proto.CreateSnapshotRequest{
+				Name:           "snap",
+				SourceVolumeId: "cluster-1/pve-1/ceph/vm-9999-pvc-ceph-source",
+				Parameters:     map[string]string{"snapshotType": "disk"},
+			},
+			expectedError: status.Error(codes.InvalidArgument, `snapshotType "disk" is not supported, use copy or vm`),
+		},
+		{
+			msg: "SnapshotTypeVMZone",
+			request: &proto.CreateSnapshotRequest{
+				Name:           "snap",
+				SourceVolumeId: "cluster-1/pve-1/ceph/vm-9999-pvc-ceph-source",
+				Parameters:     map[string]string{"snapshotType": "vm", "zone": "pve-2"},
+			},
+			expectedError: status.Error(codes.InvalidArgument, "parameter zone is not supported by vm snapshots"),
+		},
+		{
+			msg: "SnapshotTypeVMStorageNotLVMThin",
+			request: &proto.CreateSnapshotRequest{
+				Name:           "snap",
+				SourceVolumeId: "cluster-1/pve-1/ceph/vm-9999-pvc-ceph-source",
+				Parameters:     map[string]string{"snapshotType": "vm"},
+			},
+			expectedError: status.Error(codes.InvalidArgument, "storage type rbd does not support vm snapshots, use lvmthin"),
+		},
 	}
 
 	for _, testCase := range tests {
@@ -987,6 +1071,20 @@ func (ts *configuredTestSuite) TestDeleteSnapshot() {
 			msg: "PVCNonExist",
 			request: &proto.DeleteSnapshotRequest{
 				SnapshotId: "cluster-1/pve-1/local-lvm/vm-9999-pvc-none",
+			},
+			expected: &proto.DeleteSnapshotResponse{},
+		},
+		{
+			msg: "VMSnapshotNotVMSnapshotID",
+			request: &proto.DeleteSnapshotRequest{
+				SnapshotId: "cluster-1/pve-1/local-lvm/vm-9999-pvc-none@snap",
+			},
+			expectedError: status.Error(codes.InvalidArgument, "snapshot cluster-1/pve-1/local-lvm/vm-9999-pvc-none@snap is not a vm snapshot ID"),
+		},
+		{
+			msg: "VMSnapshotHolderNonExist",
+			request: &proto.DeleteSnapshotRequest{
+				SnapshotId: "cluster-1/pve-1/local-lvm/vm-99999@csi-0123456789abcdef",
 			},
 			expected: &proto.DeleteSnapshotResponse{},
 		},
