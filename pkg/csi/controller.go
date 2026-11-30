@@ -199,7 +199,19 @@ func (d *ControllerService) CreateVolume(ctx context.Context, request *csi.Creat
 			return nil, err
 		}
 
-		if _, err = d.checkVolume(ctx, srcVol); err != nil {
+		if d.snapshotKindOfID(srcVol) != nil {
+			// A restore VM is no replication VM, and Proxmox replicates only zfs.
+			if params.Replicate {
+				return nil, status.Error(codes.InvalidArgument, "parameter replicate is not supported by restores of vm snapshots")
+			}
+
+			// A vm snapshot stays on the node of its holder VM.
+			if zone != "" && zone != srcVol.Node() {
+				return nil, status.Errorf(codes.InvalidArgument, "snapshot %s is on node %s, not on %s", srcVol.VolumeID(), srcVol.Node(), zone)
+			}
+
+			zone = srcVol.Node()
+		} else if _, err = d.checkVolume(ctx, srcVol); err != nil {
 			if status.Code(err) == codes.NotFound {
 				klog.ErrorS(err, "CreateVolume: zone or volume not found", "contentSourceID", srcVol.VolumeID())
 
@@ -334,7 +346,7 @@ func (d *ControllerService) CreateVolume(ctx context.Context, request *csi.Creat
 			}
 		}
 
-		id, err = prepareReplication(ctx, cl, zone, pvc, d.vmID)
+		id, err = ensureVM(ctx, cl, zone, pvc, d.vmID)
 		if err != nil {
 			klog.ErrorS(err, "CreateVolume: failed to prepare replication", "cluster", region, "zone", zone)
 
@@ -373,6 +385,15 @@ func (d *ControllerService) CreateVolume(ctx context.Context, request *csi.Creat
 	}
 
 	vol := volume.NewVolume(region, zone, params.StorageID, fmt.Sprintf("vm-%d-%s", id, pvc), format)
+
+	if kind := d.snapshotKindOfID(srcVol); kind != nil {
+		vol, err = kind.restore(ctx, cl, srcVol, params.StorageID, pvc)
+		if err != nil {
+			klog.ErrorS(err, "CreateVolume: failed to restore volume from snapshot", "cluster", region, "snapshotID", srcVol.VolumeID())
+
+			return nil, err
+		}
+	}
 
 	klog.V(5).InfoS("CreateVolume: creating volume", "cluster", region, "zone", zone, "volumeID", vol.VolumeID(), "size", volSizeBytes)
 
@@ -495,6 +516,29 @@ func (d *ControllerService) DeleteVolume(ctx context.Context, request *csi.Delet
 		klog.ErrorS(err, "DeleteVolume: failed to get proxmox cluster", "cluster", vol.Cluster())
 
 		return nil, status.Error(codes.Internal, err.Error())
+	}
+
+	// The storage deletes the snapshots of a volume with it, which would leave VolumeSnapshots that restore nothing.
+	has, err := HasVMSnapshots(ctx, cl, vol)
+	if err != nil {
+		klog.ErrorS(err, "DeleteVolume: failed to list the VM snapshots of the volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
+
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+
+	if has {
+		return nil, status.Errorf(codes.FailedPrecondition, "volume %s has VM snapshots, delete them first", vol.VolumeID())
+	}
+
+	// A restored disk goes with its restore VM.
+	if vol.Restored() {
+		if err = deleteRestoredVolume(ctx, cl, vol); err != nil {
+			klog.ErrorS(err, "DeleteVolume: failed to delete the restore VM", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
+
+			return nil, err
+		}
+
+		return &csi.DeleteVolumeResponse{}, nil
 	}
 
 	err = deleteReplication(ctx, cl, vol, d.vmID)
@@ -864,6 +908,22 @@ func (d *ControllerService) CreateSnapshot(ctx context.Context, request *csi.Cre
 
 	storageConfig := &storages[0]
 
+	kind, err := d.snapshotKind(params)
+	if err != nil {
+		return nil, err
+	}
+
+	if kind != nil {
+		snapshot, err := kind.create(ctx, cl, vol, storageConfig, name, params)
+		if err != nil {
+			klog.ErrorS(err, "CreateSnapshot: failed to create snapshot", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
+
+			return nil, err
+		}
+
+		return &csi.CreateSnapshotResponse{Snapshot: snapshot}, nil
+	}
+
 	switch storageConfig.Type {
 	case "cifs", "pbs":
 		err = status.Error(codes.Internal, "storage type cifs, pbs do not support snapshot")
@@ -970,6 +1030,16 @@ func (d *ControllerService) DeleteSnapshot(ctx context.Context, request *csi.Del
 		klog.ErrorS(err, "DeleteSnapshot: failed to get proxmox cluster", "cluster", vol.Cluster())
 
 		return nil, status.Error(codes.Internal, err.Error())
+	}
+
+	if kind := d.snapshotKindOfID(vol); kind != nil {
+		if err = kind.delete(ctx, cl, vol); err != nil {
+			klog.ErrorS(err, "DeleteSnapshot: failed to delete snapshot", "cluster", vol.Cluster(), "snapshotID", vol.VolumeID())
+
+			return nil, err
+		}
+
+		return &csi.DeleteSnapshotResponse{}, nil
 	}
 
 	_, err = d.checkVolume(ctx, vol)

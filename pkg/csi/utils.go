@@ -212,6 +212,11 @@ func getVMByAttachedVolume(ctx context.Context, cl *proxmoxrest.Client, vol *vol
 				return false, nil
 			}
 
+			// A holder VM only has a volume attached for the length of a snapshot.
+			if isSnapshotVMName(rs.Name) {
+				return false, nil
+			}
+
 			if !slices.Contains(nodes, rs.Node) {
 				return false, nil
 			}
@@ -392,33 +397,20 @@ func driveOptions(drive qemu.Drive, options map[string]string) qemu.Drive {
 	return drive
 }
 
-func prepareReplication(ctx context.Context, cl *proxmoxrest.Client, node string, name string, vmID int) (int, error) {
+// ensureVM returns the ID of the VM called name, and creates it on node when there is none.
+func ensureVM(ctx context.Context, cl *proxmoxrest.Client, node string, name string, vmID int) (int, error) {
 	resources, err := cl.Cluster().Resources().List(ctx, pxcluster.ListFilter{Type: pxcluster.ResourceTypeVM})
 	if err != nil {
 		return 0, err
 	}
 
-	used := make(map[int]struct{}, len(resources))
-
 	for _, rs := range resources {
 		if rs.Name == name {
 			return rs.VMID, nil
 		}
-
-		used[rs.VMID] = struct{}{}
 	}
 
-	// Proxmox's nextid only checks that the given id is free, it does not search upwards.
-	id := vmID + 1
-	for {
-		if _, ok := used[id]; !ok {
-			break
-		}
-
-		id++
-	}
-
-	id, err = cl.Cluster().NextID(ctx, id)
+	id, err := freeVMID(ctx, cl, resources, vmID)
 	if err != nil {
 		return 0, err
 	}
@@ -441,6 +433,27 @@ func prepareReplication(ctx context.Context, cl *proxmoxrest.Client, node string
 	}
 
 	return id, nil
+}
+
+// freeVMID returns the lowest ID above vmID that no guest of resources uses, once Proxmox accepts it.
+func freeVMID(ctx context.Context, cl *proxmoxrest.Client, resources []pxcluster.Resource, vmID int) (int, error) {
+	used := make(map[int]struct{}, len(resources))
+
+	for _, rs := range resources {
+		used[rs.VMID] = struct{}{}
+	}
+
+	// Proxmox's nextid only checks that the given id is free, it does not search upwards.
+	id := vmID + 1
+	for {
+		if _, ok := used[id]; !ok {
+			break
+		}
+
+		id++
+	}
+
+	return cl.Cluster().NextID(ctx, id)
 }
 
 func createReplication(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volume.Volume, params StorageParameters) error {

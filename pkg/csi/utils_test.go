@@ -141,7 +141,7 @@ func TestPrepareReplication(t *testing.T) {
 
 			cl := fake.Client(t)
 
-			id, err := prepareReplication(t.Context(), cl, "pve-1", "pvc-test", 9999)
+			id, err := ensureVM(t.Context(), cl, "pve-1", "pvc-test", 9999)
 			if testCase.expectErr {
 				require.Error(t, err)
 
