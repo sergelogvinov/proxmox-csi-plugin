@@ -26,6 +26,7 @@ import (
 	"github.com/sergelogvinov/proxmox-csi-plugin/pkg/csi"
 
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 )
@@ -97,10 +98,47 @@ func SetupFakeKubernetesClient(t *testing.T) kubernetes.Interface {
 				Name:        "pvc-non-exist",
 				Annotations: map[string]string{},
 			},
+			{
+				Kind:       "PersistentVolume",
+				APIVersion: "v1",
+				Name:       "pvc-vac",
+				Spec: corev1.PersistentVolumeSpec{
+					PersistentVolumeSource: corev1.PersistentVolumeSource{
+						CSI: &corev1.CSIPersistentVolumeSource{
+							Driver:       csi.DriverName,
+							VolumeHandle: "cluster-1/pve-1/local-lvm/vm-9999-pvc-vac",
+						},
+					},
+					VolumeAttributesClassName: new("no-backup"),
+				},
+			},
+			{
+				Kind:       "PersistentVolume",
+				APIVersion: "v1",
+				Name:       "pvc-novac",
+				Spec: corev1.PersistentVolumeSpec{
+					PersistentVolumeSource: corev1.PersistentVolumeSource{
+						CSI: &corev1.CSIPersistentVolumeSource{
+							Driver:       csi.DriverName,
+							VolumeHandle: "cluster-1/pve-1/local-lvm/vm-9999-pvc-novac",
+						},
+					},
+				},
+			},
 		},
 	}
 
-	return fake.NewClientset(nodes, pv)
+	vac := &storagev1.VolumeAttributesClass{
+		Kind:       "VolumeAttributesClass",
+		APIVersion: "storage.k8s.io/v1",
+		Name:       "no-backup",
+		DriverName: csi.DriverName,
+		Parameters: map[string]string{
+			"backup": "false",
+		},
+	}
+
+	return fake.NewClientset(nodes, pv, vac)
 }
 
 // SetupFakeCluster starts a fake Proxmox cluster and points region "cluster-1"'s
@@ -139,6 +177,8 @@ func SetupFakeCluster(t *testing.T, pool *pxpool.ProxmoxPool) *fakeapi.Cluster {
 		fakeapi.WithVolume(storage.Volume{VolID: "local-lvm:vm-9999-pvc-exist-same-size", Format: "raw", Size: csi.MinChunkSizeBytes}),
 		fakeapi.WithVolume(storage.Volume{VolID: "local-lvm:vm-9999-pvc-error", Format: "raw", Size: 1 << 30}),
 		fakeapi.WithVolume(storage.Volume{VolID: "local-lvm:vm-9999-pvc-unpublished", Format: "raw", Size: 1 << 30}),
+		fakeapi.WithVolume(storage.Volume{VolID: "local-lvm:vm-9999-pvc-vac", Format: "raw", Size: 1 << 30}),
+		fakeapi.WithVolume(storage.Volume{VolID: "local-lvm:vm-9999-pvc-novac", Format: "raw", Size: 1 << 30}),
 	)
 
 	// Pve-3 exercises an uppercase Proxmox node name through attach/detach: node lookups,

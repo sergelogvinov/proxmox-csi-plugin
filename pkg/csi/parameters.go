@@ -169,7 +169,7 @@ func ExtractModifyVolumeParameters(parameters map[string]string) (ModifyVolumePa
 // MergeMap converts ModifyVolumeParameters to a map of string and merge it with the provided map.
 func (p ModifyVolumeParameters) MergeMap(orig map[string]string) map[string]string {
 	m := map[string]string{}
-	mapByTag(p, m, "cfg")
+	mapByTag(p, m, "json")
 
 	for key, value := range orig {
 		if m[key] != "" {
