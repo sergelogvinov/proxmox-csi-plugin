@@ -37,7 +37,9 @@ import (
 	pxpool "github.com/sergelogvinov/go-proxmox-pool"
 	proxmoxrest "github.com/sergelogvinov/go-proxmox-rest"
 	"github.com/sergelogvinov/go-proxmox-rest/cluster"
+	"github.com/sergelogvinov/go-proxmox-rest/nodes/tasks"
 	pxstorage "github.com/sergelogvinov/go-proxmox-rest/storage"
+	"github.com/sergelogvinov/go-proxmox-rest/task"
 	csiconfig "github.com/sergelogvinov/proxmox-csi-plugin/pkg/config"
 	"github.com/sergelogvinov/proxmox-csi-plugin/pkg/metrics"
 	toolsproxmox "github.com/sergelogvinov/proxmox-csi-plugin/pkg/tools/proxmox"
@@ -56,6 +58,9 @@ const (
 
 	// resizeRequired is the key for the volume context parameter to indicate whether resize is required after restore from snapshot
 	resizeRequired = "resizeRequired"
+
+	// copyCheckTimeout bounds how long a retry waits to learn the outcome of a copy that no longer runs
+	copyCheckTimeout = 10 * time.Second
 )
 
 var controllerCaps = []csi.ControllerServiceCapability_RPC_Type{
@@ -80,6 +85,7 @@ type ControllerService struct {
 	vmID     int
 
 	storageCapacity *cache.Cache
+	copyTasks       *cache.Cache
 	vmLocks         *VMLocks
 }
 
@@ -122,6 +128,11 @@ func (d *ControllerService) Init() {
 
 	if d.storageCapacity == nil {
 		d.storageCapacity = cache.New(time.Minute, 5*time.Minute)
+	}
+
+	if d.copyTasks == nil {
+		// A record is removed once its copy is known to have ended, so it does not expire.
+		d.copyTasks = cache.New(cache.NoExpiration, 0)
 	}
 }
 
@@ -376,6 +387,10 @@ func (d *ControllerService) CreateVolume(ctx context.Context, request *csi.Creat
 
 	klog.V(5).InfoS("CreateVolume: creating volume", "cluster", region, "zone", zone, "volumeID", vol.VolumeID(), "size", volSizeBytes)
 
+	if err := d.checkCopy(ctx, cl, vol); err != nil {
+		return nil, err
+	}
+
 	size, err := getVolumeSize(ctx, cl, vol)
 	if err != nil {
 		if err.Error() != ErrorNotFound {
@@ -408,8 +423,8 @@ func (d *ControllerService) CreateVolume(ctx context.Context, request *csi.Creat
 				return nil, status.Errorf(codes.InvalidArgument, "storage mismatch: requested storage %s does not match snapshot storage %s", vol.Storage(), srcVol.Storage())
 			}
 
-			if err = copyVolume(ctx, cl, srcVol, vol); mc.ObserveRequest(err) != nil {
-				return nil, status.Error(codes.Internal, err.Error())
+			if err = copyVolume(ctx, cl, d.copyTasks, srcVol, vol); mc.ObserveRequest(err) != nil {
+				return nil, d.copyError(err, vol)
 			}
 		} else {
 			if err = createVolume(ctx, cl, vol, volSizeBytes); mc.ObserveRequest(err) != nil {
@@ -920,6 +935,10 @@ func (d *ControllerService) CreateSnapshot(ctx context.Context, request *csi.Cre
 
 	klog.V(5).InfoS("CreateSnapshot", "storageConfig", storageConfig, "volumeID", vol.VolumeID(), "snapshotID", snapshotID.VolumeID(), "params", params)
 
+	if err = d.checkCopy(ctx, cl, snapshotID); err != nil {
+		return nil, err
+	}
+
 	size, err := getVolumeSize(ctx, cl, snapshotID)
 	if err != nil {
 		if err.Error() != ErrorNotFound {
@@ -928,11 +947,17 @@ func (d *ControllerService) CreateSnapshot(ctx context.Context, request *csi.Cre
 			return nil, status.Error(codes.Internal, err.Error())
 		}
 
-		err = copyVolume(ctx, cl, vol, snapshotID)
+		err = copyVolume(ctx, cl, d.copyTasks, vol, snapshotID)
 		if err != nil {
-			klog.ErrorS(err, "CreateSnapshot: failed to create snapshot", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "snapshotID", snapshotID.VolumeID())
+			err = d.copyError(err, snapshotID)
+			if status.Code(err) == codes.Unavailable {
+				// The copy still runs, which is expected for a large volume.
+				klog.V(3).InfoS("CreateSnapshot: snapshot is not yet created", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "snapshotID", snapshotID.VolumeID(), "reason", err)
+			} else {
+				klog.ErrorS(err, "CreateSnapshot: failed to create snapshot", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "snapshotID", snapshotID.VolumeID())
+			}
 
-			return nil, status.Error(codes.Internal, err.Error())
+			return nil, err
 		}
 
 		size, err = getVolumeSize(ctx, cl, snapshotID)
@@ -1238,4 +1263,50 @@ func (d *ControllerService) checkVolume(ctx context.Context, vol *volume.Volume)
 	}
 
 	return size, nil
+}
+
+// copyError returns Unavailable while the copy of destVol may still run, so the error is not final and the
+// request is retried. Any other copy error is Internal.
+func (d *ControllerService) copyError(err error, destVol *volume.Volume) error {
+	if failed, _ := errors.AsType[*copyFailedError](err); failed == nil {
+		if _, ok := d.copyTasks.Get(destVol.VolumeID()); ok {
+			return status.Error(codes.Unavailable, err.Error())
+		}
+	}
+
+	return status.Error(codes.Internal, err.Error())
+}
+
+// checkCopy returns an error while a copy that an earlier request started still writes destVol, and the
+// copy's error once it failed. The copy's outcome is decided as the library's Wait does.
+func (d *ControllerService) checkCopy(ctx context.Context, cl *proxmoxrest.Client, destVol *volume.Volume) error {
+	v, ok := d.copyTasks.Get(destVol.VolumeID())
+	if !ok {
+		return nil
+	}
+
+	copyTask, ok := v.(*task.Task)
+	if !ok {
+		return nil
+	}
+
+	// Wait blocks while the copy runs, so ask first.
+	if st, err := copyTask.Status(ctx); err == nil && st.Status == tasks.StateRunning {
+		return status.Errorf(codes.Unavailable, "volume %s is not yet available", destVol.VolumeID())
+	}
+
+	err := copyTask.Wait(ctx, &tasks.WaitOptions{Timeout: copyCheckTimeout})
+	if failed, ok := errors.AsType[*tasks.FailedError](err); ok {
+		forgetFailedCopy(ctx, cl, d.copyTasks, destVol)
+
+		return status.Error(codes.Internal, (&copyFailedError{volumeID: destVol.VolumeID(), exitStatus: failed.ExitStatus}).Error())
+	}
+
+	if err != nil {
+		return status.Errorf(codes.Unavailable, "unable to check the copy of volume %s: %v", destVol.VolumeID(), err)
+	}
+
+	d.copyTasks.Delete(destVol.VolumeID())
+
+	return nil
 }
