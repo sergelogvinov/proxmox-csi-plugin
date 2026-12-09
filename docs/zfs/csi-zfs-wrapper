@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Forced command for the CSI controller's SSH key (authorized_keys `command="..."`):
+# runs only the zfs commands the controller issues, on the controller's datasets.
+# `zfs allow` cannot be limited to a name prefix; this wrapper is what limits the key.
+# One pool per key: set CSI_ZFS_POOL (the storage's pool) and CSI_ZFS_PREFIX
+# (vm-<controllerVmID>-) in the forced command; use one key per pool.
+set -euo pipefail
+
+POOL=${CSI_ZFS_POOL:-rpool/data}
+PREFIX=${CSI_ZFS_PREFIX:-vm-9999-}
+RETIRED=proxmox-csi:retired
+ZFS=${CSI_ZFS_BIN:-/sbin/zfs}
+
+deny() { echo "forbidden: $*" >&2; exit 1; }
+
+read -r -a a <<< "${SSH_ORIGINAL_COMMAND:-}"
+[[ ${#a[@]} -ge 3 && ${a[0]} == zfs ]] || deny "not a zfs command"
+
+name='[A-Za-z0-9][A-Za-z0-9_.:-]*'
+pool=${POOL//./\\.}
+ds_re="^${pool}/${PREFIX}${name}\$"
+snap_re="^${pool}/${PREFIX}${name}@${name}\$"
+ds()   { [[ $1 =~ $ds_re ]]; }
+snap() { [[ $1 =~ $snap_re ]]; }
+
+set -- "${a[@]:1}"
+case "$*" in
+  "list -H -t snapshot -o name "*)
+    [[ $# -eq 7 ]] && { ds "$7" || snap "$7"; } || deny "$*" ;;
+  "get -H -o name,value -t volume -r $RETIRED $POOL")
+    ;; # the retired datasets of the pool, for the cleanup
+  "get -Hp -o value "*)
+    [[ $# -eq 6 ]] && [[ $5 == origin || $5 == volsize,creation || $5 == "$RETIRED" ]] && { ds "$6" || snap "$6"; } || deny "$*" ;;
+  "snapshot "*)
+    [[ $# -eq 2 ]] && snap "$2" || deny "$*" ;;
+  "clone "*)
+    [[ $# -eq 3 ]] && snap "$2" && ds "$3" || deny "$*" ;;
+  "set $RETIRED=on "*)
+    [[ $# -eq 3 ]] && ds "$3" || deny "$*" ;;
+  "destroy -d "*)
+    [[ $# -eq 3 ]] && snap "$3" || deny "$*" ;;
+  "destroy "*)
+    # A volume dataset only once the controller retired it; without -r zfs refuses
+    # while it has snapshots or clones.
+    [[ $# -eq 2 ]] && ds "$2" && [[ $("$ZFS" get -H -o value "$RETIRED" "$2" 2>/dev/null) == on ]] || deny "$*" ;;
+  *) deny "$*" ;;
+esac
+
+exec "$ZFS" "$@"

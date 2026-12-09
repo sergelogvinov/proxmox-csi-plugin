@@ -81,6 +81,7 @@ type ControllerService struct {
 
 	storageCapacity *cache.Cache
 	vmLocks         *VMLocks
+	zfs             *zfsFeature
 }
 
 // NewControllerService returns a new controller service
@@ -103,6 +104,10 @@ func NewControllerService(kclient kubernetes.Interface, cloudConfig string) (*Co
 	}
 
 	d.Init()
+
+	if d.zfs, err = newZFSFeature(cfg.Features.ZFS); err != nil {
+		return nil, err
+	}
 
 	return d, nil
 }
@@ -165,6 +170,10 @@ func (d *ControllerService) CreateVolume(ctx context.Context, request *csi.Creat
 	accessibleTopology := request.GetAccessibilityRequirements()
 
 	region, zone := locationFromTopologyRequirement(accessibleTopology)
+	if region, zone, err = d.zfsRestorePlacement(request, params.Replicate, region, zone); err != nil {
+		return nil, err
+	}
+
 	if region == "" {
 		err := status.Error(codes.Internal, "cannot find best region")
 		klog.ErrorS(err, "CreateVolume: region is empty", "accessibleTopology", accessibleTopology)
@@ -199,7 +208,7 @@ func (d *ControllerService) CreateVolume(ctx context.Context, request *csi.Creat
 			return nil, err
 		}
 
-		if _, err = d.checkVolume(ctx, srcVol); err != nil {
+		if _, err = d.checkVolume(ctx, zfsSnapshotSource(srcVol)); err != nil {
 			if status.Code(err) == codes.NotFound {
 				klog.ErrorS(err, "CreateVolume: zone or volume not found", "contentSourceID", srcVol.VolumeID())
 
@@ -377,6 +386,12 @@ func (d *ControllerService) CreateVolume(ctx context.Context, request *csi.Creat
 	klog.V(5).InfoS("CreateVolume: creating volume", "cluster", region, "zone", zone, "volumeID", vol.VolumeID(), "size", volSizeBytes)
 
 	size, err := getVolumeSize(ctx, cl, vol)
+	if err == nil {
+		if zerr := d.zfsRefuseRetired(ctx, cl, vol); zerr != nil {
+			return nil, zerr
+		}
+	}
+
 	if err != nil {
 		if err.Error() != ErrorNotFound {
 			klog.ErrorS(err, "CreateVolume: failed to check volume", "cluster", region, "volumeID", vol.VolumeID())
@@ -386,7 +401,11 @@ func (d *ControllerService) CreateVolume(ctx context.Context, request *csi.Creat
 
 		mc := metrics.NewMetricContext("createVolume")
 
-		if srcVol != nil {
+		if srcDisk, snapName, ok := zfsSnapshotOf(srcVol); ok {
+			if err := d.cloneZFSSnapshot(ctx, cl, storageConfig, srcVol, srcDisk, snapName, vol); mc.ObserveRequest(err) != nil {
+				return nil, err
+			}
+		} else if srcVol != nil {
 			size, err := getVolumeSize(ctx, cl, srcVol)
 			if err != nil {
 				if err.Error() != ErrorNotFound {
@@ -497,6 +516,8 @@ func (d *ControllerService) DeleteVolume(ctx context.Context, request *csi.Delet
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
+	defer d.lockZFSVolume(vol)()
+
 	err = deleteReplication(ctx, cl, vol, d.vmID)
 	if err != nil {
 		klog.ErrorS(err, "DeleteVolume: failed to delete replication", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
@@ -526,12 +547,18 @@ func (d *ControllerService) DeleteVolume(ctx context.Context, request *csi.Delet
 		}
 	}
 
+	if retired, err := d.retireZFSVolume(ctx, cl, node, vol); err != nil || retired {
+		return &csi.DeleteVolumeResponse{}, err
+	}
+
 	mc := metrics.NewMetricContext("deleteVolume")
 	if err := toolsproxmox.DeleteStorageVolume(ctx, cl, node, vol.Storage(), vol.Disk()); mc.ObserveRequest(err) != nil {
 		klog.ErrorS(err, "DeleteVolume: failed to delete volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
 
 		return nil, status.Error(codes.Internal, fmt.Sprintf("failed to delete volume: %s, %v", vol.VolumeID(), err))
 	}
+
+	d.sweepRetiredZFS(ctx, cl, node, vol)
 
 	klog.V(3).InfoS("DeleteVolume: volume deleted", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
 
@@ -903,6 +930,10 @@ func (d *ControllerService) CreateSnapshot(ctx context.Context, request *csi.Cre
 		vol.SetNode(node)
 	}
 
+	if params["snapshotMethod"] == "zfs" {
+		return d.createZFSSnapshot(ctx, cl, storageConfig, vol, name, params)
+	}
+
 	snapshotID := vol.CopyVolume(fmt.Sprintf("vm-%d-%s", d.vmID, name))
 
 	if params["zone"] != "" {
@@ -970,6 +1001,10 @@ func (d *ControllerService) DeleteSnapshot(ctx context.Context, request *csi.Del
 		klog.ErrorS(err, "DeleteSnapshot: failed to get proxmox cluster", "cluster", vol.Cluster())
 
 		return nil, status.Error(codes.Internal, err.Error())
+	}
+
+	if disk, snapName, ok := zfsSnapshotOf(vol); ok {
+		return d.deleteZFSSnapshot(ctx, cl, vol, disk, snapName)
 	}
 
 	_, err = d.checkVolume(ctx, vol)
