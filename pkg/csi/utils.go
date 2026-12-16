@@ -26,6 +26,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/patrickmn/go-cache"
 	"github.com/siderolabs/go-retry/retry"
 
 	pxpool "github.com/sergelogvinov/go-proxmox-pool"
@@ -784,7 +785,9 @@ func updateVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volu
 	return nil
 }
 
-func copyVolume(ctx context.Context, cl *proxmoxrest.Client, srcVol *volume.Volume, destVol *volume.Volume) error {
+// copyVolume copies srcVol to destVol. Proxmox lists the target as soon as the copy starts, so the copy task is
+// kept in copies until it ends, and checkCopy keeps a retried request from taking the target for a finished copy.
+func copyVolume(ctx context.Context, cl *proxmoxrest.Client, copies *cache.Cache, srcVol *volume.Volume, destVol *volume.Volume) error {
 	if srcVol.Node() == "" {
 		return errors.New("node is required")
 	}
@@ -801,20 +804,46 @@ func copyVolume(ctx context.Context, cl *proxmoxrest.Client, srcVol *volume.Volu
 		opts.TargetNode = destVol.Node()
 	}
 
-	task, err := cl.Nodes(srcVol.Node()).Storage().Content(srcVol.Storage()).Copy(ctx, srcVol.Disk(), opts)
+	copyTask, err := cl.Nodes(srcVol.Node()).Storage().Content(srcVol.Storage()).Copy(ctx, srcVol.Disk(), opts)
 	if err != nil {
 		return fmt.Errorf("failed to copy pvc: %v, opts=%+v", err, opts)
 	}
 
-	if err := task.Wait(ctx, &tasks.WaitOptions{PollInterval: 15 * time.Second, Timeout: 4 * time.Minute}); err != nil {
+	copies.SetDefault(destVol.VolumeID(), copyTask)
+
+	if err := copyTask.Wait(ctx, &tasks.WaitOptions{PollInterval: 15 * time.Second, Timeout: 4 * time.Minute}); err != nil {
 		if failed, ok := errors.AsType[*tasks.FailedError](err); ok {
-			return fmt.Errorf("failed to copy disk, exit status: %s", failed.ExitStatus)
+			forgetFailedCopy(ctx, cl, copies, destVol)
+
+			return &copyFailedError{volumeID: destVol.VolumeID(), exitStatus: failed.ExitStatus}
 		}
 
+		// The copy may still run, so its record stays for checkCopy.
 		return fmt.Errorf("unable to copy virtual machine disk: %w", err)
 	}
 
+	copies.Delete(destVol.VolumeID())
+
 	return nil
+}
+
+// copyFailedError is a copy that ended in error.
+type copyFailedError struct {
+	volumeID   string
+	exitStatus string
+}
+
+func (e *copyFailedError) Error() string {
+	return "failed to copy disk to " + e.volumeID + ", exit status: " + e.exitStatus
+}
+
+// forgetFailedCopy drops the record of a failed copy once its target is gone, so the next request copies again.
+// A target that is still listed stays, since the driver cannot tell that this copy created it. The record then
+// stays too, so retries return the copy's error and never report that target as ready.
+func forgetFailedCopy(ctx context.Context, cl *proxmoxrest.Client, copies *cache.Cache, destVol *volume.Volume) {
+	if _, err := getVolumeSize(ctx, cl, destVol); err != nil && err.Error() == ErrorNotFound {
+		copies.Delete(destVol.VolumeID())
+	}
 }
 
 func waitAttachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volume.Volume) error {
