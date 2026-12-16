@@ -20,7 +20,8 @@ limitations under the License.
 // mutable Proxmox disk parameters (backup, diskIOPS, diskMBps, ...) can be
 // changed after provisioning by pointing spec.volumeAttributesClassName at a
 // new class, and that the driver's ControllerModifyVolume call actually
-// carries the change through. See docs/e2e.md and docs/volume-attributes.yaml.
+// carries the change through - and that the change survives a detach/attach
+// cycle. See docs/e2e.md and docs/volume-attributes.yaml.
 package attributes
 
 import (

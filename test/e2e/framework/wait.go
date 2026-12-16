@@ -276,6 +276,37 @@ func WaitForPodGone(ctx context.Context, clientset *kubernetes.Clientset, namesp
 	return nil
 }
 
+// WaitForPVDetached polls until no VolumeAttachment references the named
+// PersistentVolume. The external-attacher only removes a VolumeAttachment
+// once ControllerUnpublishVolume succeeded, which itself waits for the disk
+// to leave the Proxmox VM - so unlike WaitForPodGone, this confirms the disk
+// was really detached, and the next pod gets a fresh attach.
+func WaitForPVDetached(ctx context.Context, clientset *kubernetes.Clientset, pvName string, timeout time.Duration) error {
+	err := wait.PollUntilContextTimeout(ctx, pollInterval, timeout, true, func(ctx context.Context) (bool, error) {
+		attachments, err := clientset.StorageV1().VolumeAttachments().List(ctx, metav1.ListOptions{})
+
+		switch {
+		case isTransientError(err):
+			return false, nil
+		case err != nil:
+			return false, err
+		}
+
+		for _, va := range attachments.Items {
+			if name := va.Spec.Source.PersistentVolumeName; name != nil && *name == pvName {
+				return false, nil
+			}
+		}
+
+		return true, nil
+	})
+	if err != nil {
+		return fmt.Errorf("pv %q was not detached: %w", pvName, err)
+	}
+
+	return nil
+}
+
 // WaitForPVGone polls until the named PersistentVolume no longer exists.
 func WaitForPVGone(ctx context.Context, clientset *kubernetes.Clientset, name string, timeout time.Duration) error {
 	err := waitForGone(ctx, timeout, func(ctx context.Context) error {
