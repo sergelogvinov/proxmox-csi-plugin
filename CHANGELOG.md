@@ -5,6 +5,13 @@
 
 * enable support for capmox ([6145c7d](https://github.com/sergelogvinov/proxmox-csi-plugin/commit/6145c7d91cfc47c131ac453e2a90a915e5694b2b))
 
+## [0.23.1](https://github.com/sergelogvinov/proxmox-csi-plugin/compare/v0.23.0...v0.23.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* apply volume attributes class parameters on every publish ([8c7bbbb](https://github.com/sergelogvinov/proxmox-csi-plugin/commit/8c7bbbbec7d02afdc0930e5b2991366426ff9a81))
+
 ## [0.23.0](https://github.com/sergelogvinov/proxmox-csi-plugin/compare/v0.22.1...v0.23.0) (2026-11-30)
 
 
