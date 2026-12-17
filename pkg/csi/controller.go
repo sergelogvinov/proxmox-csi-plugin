@@ -266,6 +266,21 @@ func (d *ControllerService) CreateVolume(ctx context.Context, request *csi.Creat
 		zone = zones[0]
 	}
 
+	nodes, err := cl.Cluster().Resources().List(ctx, cluster.ListFilter{Type: cluster.ResourceTypeNode})
+	if err != nil {
+		klog.ErrorS(err, "CreateVolume: failed to list cluster nodes", "cluster", region)
+
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+
+	// The topology label may differ from the Proxmox node name only in case.
+	// Keep the label for the topology and the volume ID, use the canonical
+	// node name for API calls.
+	node, ok := resolveNode(nodes, zone)
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "zone %s not found in cluster %s", zone, region)
+	}
+
 	topology := []*csi.Topology{
 		{
 			Segments: map[string]string{
@@ -316,17 +331,10 @@ func (d *ControllerService) CreateVolume(ctx context.Context, request *csi.Creat
 			return nil, status.Error(codes.InvalidArgument, "parameter replicateZones must be provided in replication mode")
 		}
 
-		nodes, err := cl.Cluster().Resources().List(ctx, cluster.ListFilter{Type: cluster.ResourceTypeNode})
-		if err != nil {
-			klog.ErrorS(err, "CreateVolume: failed to list cluster nodes", "cluster", region)
-
-			return nil, status.Error(codes.Internal, err.Error())
-		}
-
 		for z := range strings.SplitSeq(params.ReplicateZones, ",") {
 			z = strings.TrimSpace(z)
 
-			if !slices.ContainsFunc(nodes, func(rs cluster.Resource) bool { return rs.Node == z }) {
+			if _, ok := resolveNode(nodes, z); !ok {
 				err := status.Errorf(codes.NotFound, "replicate zone %s not found in cluster %s", z, region)
 				klog.ErrorS(err, "CreateVolume: replicate zone not found", "cluster", region, "zone", z)
 
@@ -334,7 +342,7 @@ func (d *ControllerService) CreateVolume(ctx context.Context, request *csi.Creat
 			}
 		}
 
-		id, err = prepareReplication(ctx, cl, zone, pvc, d.vmID)
+		id, err = prepareReplication(ctx, cl, node, pvc, d.vmID)
 		if err != nil {
 			klog.ErrorS(err, "CreateVolume: failed to prepare replication", "cluster", region, "zone", zone)
 
@@ -373,6 +381,7 @@ func (d *ControllerService) CreateVolume(ctx context.Context, request *csi.Creat
 	}
 
 	vol := volume.NewVolume(region, zone, params.StorageID, fmt.Sprintf("vm-%d-%s", id, pvc), format)
+	vol.SetNode(node)
 
 	klog.V(5).InfoS("CreateVolume: creating volume", "cluster", region, "zone", zone, "volumeID", vol.VolumeID(), "size", volSizeBytes)
 
@@ -797,6 +806,16 @@ func (d *ControllerService) GetCapacity(ctx context.Context, request *csi.GetCap
 			zone = zones[0]
 		}
 
+		nodes, err := cl.Cluster().Resources().List(ctx, cluster.ListFilter{Type: cluster.ResourceTypeNode})
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+
+		node, ok := resolveNode(nodes, zone)
+		if !ok {
+			return nil, status.Errorf(codes.NotFound, "zone %s not found in cluster %s", zone, region)
+		}
+
 		availableCapacity := int64(0)
 		key := strings.Join([]string{region, zone, storageID}, "/")
 
@@ -809,7 +828,7 @@ func (d *ControllerService) GetCapacity(ctx context.Context, request *csi.GetCap
 		if availableCapacity == 0 {
 			mc := metrics.NewMetricContext("storageStatus")
 
-			storageStatus, err := cl.Nodes(zone).Storage().Status(ctx, storageID)
+			storageStatus, err := cl.Nodes(node).Storage().Status(ctx, storageID)
 			if mc.ObserveRequest(err) != nil {
 				klog.ErrorS(err, "GetCapacity: failed to get storage status", "cluster", region, "storageID", storageID, "storageConfig", storageConfig)
 
@@ -913,16 +932,31 @@ func (d *ControllerService) CreateSnapshot(ctx context.Context, request *csi.Cre
 	snapshotID := vol.CopyVolume(fmt.Sprintf("vm-%d-%s", d.vmID, name))
 
 	if params["zone"] != "" {
-		if len(storageConfig.Nodes) > 0 {
-			if !slices.Contains(storageConfig.Nodes, params["zone"]) {
-				err = status.Error(codes.InvalidArgument, "zone specified in parameters is not valid for the storage")
-				klog.ErrorS(err, "CreateSnapshot: invalid zone in parameters", "cluster", vol.Cluster(), "storageID", vol.Storage(), "zone", params["zone"])
+		nodeResources, listErr := cl.Cluster().Resources().List(ctx, cluster.ListFilter{Type: cluster.ResourceTypeNode})
+		if listErr != nil {
+			klog.ErrorS(listErr, "CreateSnapshot: failed to list cluster nodes", "cluster", vol.Cluster())
 
-				return nil, err
-			}
+			return nil, status.Error(codes.Internal, listErr.Error())
 		}
 
+		targetNode, ok := resolveNode(nodeResources, params["zone"])
+		if !ok {
+			zoneErr := status.Errorf(codes.NotFound, "zone %s not found in cluster %s", params["zone"], vol.Cluster())
+			klog.ErrorS(zoneErr, "CreateSnapshot: zone in parameters not found", "cluster", vol.Cluster(), "zone", params["zone"])
+
+			return nil, zoneErr
+		}
+
+		if len(storageConfig.Nodes) > 0 && !slices.ContainsFunc(storageConfig.Nodes, func(node string) bool { return strings.EqualFold(node, targetNode) }) {
+			zoneErr := status.Error(codes.InvalidArgument, "zone specified in parameters is not valid for the storage")
+			klog.ErrorS(zoneErr, "CreateSnapshot: invalid zone in parameters", "cluster", vol.Cluster(), "storageID", vol.Storage(), "zone", params["zone"])
+
+			return nil, zoneErr
+		}
+
+		// Keep the label in the snapshot ID, but copy to the canonical target node.
 		snapshotID.SetZone(params["zone"])
+		snapshotID.SetNode(targetNode)
 	}
 
 	klog.V(5).InfoS("CreateSnapshot", "storageConfig", storageConfig, "volumeID", vol.VolumeID(), "snapshotID", snapshotID.VolumeID(), "params", params)
@@ -1240,9 +1274,14 @@ func (d *ControllerService) checkVolume(ctx context.Context, vol *volume.Volume)
 			return 0, status.Error(codes.Internal, err.Error())
 		}
 
-		if !slices.ContainsFunc(nodes, func(rs cluster.Resource) bool { return rs.Node == vol.Zone() }) {
+		node, ok := resolveNode(nodes, vol.Zone())
+		if !ok {
 			return 0, status.Errorf(codes.NotFound, "zone %s not found in cluster %s", vol.Zone(), vol.Cluster())
 		}
+
+		// The zone label stays in the volume ID, but Proxmox API calls need
+		// the node name with its original casing.
+		vol.SetNode(node)
 	}
 
 	// Check shared storage volumes across all nodes in the cluster

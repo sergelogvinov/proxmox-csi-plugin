@@ -428,6 +428,26 @@ func (ts *configuredTestSuite) TestCreateVolume() {
 			expectedError: status.Error(codes.NotFound, "replicate zone pve-99 not found in cluster cluster-1"),
 		},
 		{
+			msg: "ZoneNotFound",
+			request: &proto.CreateVolumeRequest{
+				Name:               "pvc-missing-zone",
+				Parameters:         volParam,
+				VolumeCapabilities: []*proto.VolumeCapability{volcap},
+				CapacityRange:      volsize,
+				AccessibilityRequirements: &proto.TopologyRequirement{
+					Preferred: []*proto.Topology{
+						{
+							Segments: map[string]string{
+								corev1.LabelTopologyRegion: "cluster-1",
+								corev1.LabelTopologyZone:   "pve-99",
+							},
+						},
+					},
+				},
+			},
+			expectedError: status.Error(codes.NotFound, "zone pve-99 not found in cluster cluster-1"),
+		},
+		{
 			msg: "PVCAlreadyExistSameSize",
 			request: &proto.CreateVolumeRequest{
 				Name:               "pvc-exist-same-size",
@@ -495,6 +515,40 @@ func (ts *configuredTestSuite) TestCreateVolume() {
 				},
 			},
 		},
+		{
+			msg: "CreateVolumeMixedCaseZone",
+			request: &proto.CreateVolumeRequest{
+				Name:               "pvc-mixed",
+				Parameters:         volParam,
+				VolumeCapabilities: []*proto.VolumeCapability{volcap},
+				CapacityRange:      volsize,
+				AccessibilityRequirements: &proto.TopologyRequirement{
+					Preferred: []*proto.Topology{
+						{
+							Segments: map[string]string{
+								corev1.LabelTopologyRegion: "cluster-1",
+								corev1.LabelTopologyZone:   "pve-3",
+							},
+						},
+					},
+				},
+			},
+			expected: &proto.CreateVolumeResponse{
+				Volume: &proto.Volume{
+					VolumeId:      "cluster-1/pve-3/local-lvm/vm-9999-pvc-mixed",
+					VolumeContext: volParamDefaults,
+					CapacityBytes: csi.MinChunkSizeBytes,
+					AccessibleTopology: []*proto.Topology{
+						{
+							Segments: map[string]string{
+								corev1.LabelTopologyRegion: "cluster-1",
+								corev1.LabelTopologyZone:   "pve-3",
+							},
+						},
+					},
+				},
+			},
+		},
 	}
 
 	for _, testCase := range tests {
@@ -509,6 +563,59 @@ func (ts *configuredTestSuite) TestCreateVolume() {
 			}
 		})
 	}
+}
+
+// A zone label that differs from the PVE node name only in case must pass the
+// replication checks. The single replicate zone is the volume's own node, so
+// no replication job is created and the fake API (which has no replication
+// endpoint) is enough.
+func (ts *configuredTestSuite) TestCreateVolumeReplicationMixedCaseZone() {
+	ts.fake.FailRequests("GET /storage/{storage}", fakeapi.WithFaultMessage("Permission check failed"))
+
+	resp, err := ts.s.CreateVolume(ts.T().Context(), &proto.CreateVolumeRequest{
+		Name: "volume-replicate-mixed",
+		Parameters: map[string]string{
+			"storage":        "zfs",
+			"replicate":      "true",
+			"replicateZones": "PVE-1",
+		},
+		VolumeCapabilities: []*proto.VolumeCapability{
+			{
+				AccessMode: &proto.VolumeCapability_AccessMode{
+					Mode: proto.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
+				},
+				AccessType: &proto.VolumeCapability_Mount{
+					Mount: &proto.VolumeCapability_MountVolume{
+						FsType: "ext4",
+					},
+				},
+			},
+		},
+		CapacityRange: &proto.CapacityRange{
+			RequiredBytes: 1,
+			LimitBytes:    100 * 1024 * 1024 * 1024,
+		},
+		AccessibilityRequirements: &proto.TopologyRequirement{
+			Preferred: []*proto.Topology{
+				{
+					Segments: map[string]string{
+						corev1.LabelTopologyRegion: "cluster-1",
+						corev1.LabelTopologyZone:   "pve-1",
+					},
+				},
+			},
+		},
+	})
+	ts.Require().NoError(err)
+	ts.Require().Equal("cluster-1//zfs/vm-10000-volume-replicate-mixed", resp.Volume.VolumeId)
+	ts.Require().Equal([]*proto.Topology{
+		{
+			Segments: map[string]string{
+				corev1.LabelTopologyRegion: "cluster-1",
+				corev1.LabelTopologyZone:   "PVE-1",
+			},
+		},
+	}, resp.Volume.AccessibleTopology)
 }
 
 //nolint:dupl
@@ -689,6 +796,21 @@ func (ts *configuredTestSuite) TestControllerPublishVolumeError() {
 			request: &proto.ControllerPublishVolumeRequest{
 				NodeId:           "cluster-1-node-3",
 				VolumeId:         "cluster-1/Pve-3/local-lvm/vm-9999-pvc-node3",
+				VolumeCapability: volCap,
+				VolumeContext:    volCtx,
+			},
+			expected: &proto.ControllerPublishVolumeResponse{
+				PublishContext: map[string]string{
+					"DevicePath": "/dev/disk/by-id/wwn-0x5056432d49443031",
+					"lun":        "1",
+				},
+			},
+		},
+		{
+			msg: "VolumeAlreadyAttachedMixedCaseZone",
+			request: &proto.ControllerPublishVolumeRequest{
+				NodeId:           "cluster-1-node-3",
+				VolumeId:         "cluster-1/pve-3/local-lvm/vm-9999-pvc-node3",
 				VolumeCapability: volCap,
 				VolumeContext:    volCtx,
 			},
@@ -1001,6 +1123,38 @@ func (ts *configuredTestSuite) TestGetCapacity() {
 				AvailableCapacity: 50 * 1024 * 1024 * 1024,
 			},
 		},
+		{
+			msg: "StorageMixedCaseZone",
+			request: &proto.GetCapacityRequest{
+				AccessibleTopology: &proto.Topology{
+					Segments: map[string]string{
+						corev1.LabelTopologyRegion: "cluster-1",
+						corev1.LabelTopologyZone:   "pve-3",
+					},
+				},
+				Parameters: map[string]string{
+					csi.StorageIDKey: "local-lvm",
+				},
+			},
+			expected: &proto.GetCapacityResponse{
+				AvailableCapacity: 50 * 1024 * 1024 * 1024,
+			},
+		},
+		{
+			msg: "StorageZoneNotFound",
+			request: &proto.GetCapacityRequest{
+				AccessibleTopology: &proto.Topology{
+					Segments: map[string]string{
+						corev1.LabelTopologyRegion: "cluster-1",
+						corev1.LabelTopologyZone:   "pve-99",
+					},
+				},
+				Parameters: map[string]string{
+					csi.StorageIDKey: "local-lvm",
+				},
+			},
+			expectedError: status.Error(codes.NotFound, "zone pve-99 not found in cluster cluster-1"),
+		},
 	}
 
 	for _, testCase := range tests {
@@ -1051,6 +1205,24 @@ func (ts *configuredTestSuite) TestCreateSnapshot() {
 			},
 			expectedError: status.Error(codes.Internal, "storage type rbd(ceph) does not support snapshot"),
 		},
+		{
+			msg: "UnknownZoneParam",
+			request: &proto.CreateSnapshotRequest{
+				Name:           "snap",
+				SourceVolumeId: "cluster-1/pve-3/local-lvm/vm-9999-pvc-node3",
+				Parameters:     map[string]string{"zone": "pve-99"},
+			},
+			expectedError: status.Error(codes.NotFound, "zone pve-99 not found in cluster cluster-1"),
+		},
+		{
+			msg: "ZoneParamWithoutStorage",
+			request: &proto.CreateSnapshotRequest{
+				Name:           "snap",
+				SourceVolumeId: "cluster-1/pve-3/local-lvm/vm-9999-pvc-node3",
+				Parameters:     map[string]string{"zone": "pve-2"},
+			},
+			expectedError: status.Error(codes.InvalidArgument, "zone specified in parameters is not valid for the storage"),
+		},
 	}
 
 	for _, testCase := range tests {
@@ -1063,6 +1235,52 @@ func (ts *configuredTestSuite) TestCreateSnapshot() {
 				ts.Require().Error(err)
 				ts.Require().Equal(testCase.expectedError, err)
 			}
+		})
+	}
+}
+
+// A snapshot copied to another zone from a volume whose topology label differs
+// from the node name only in case must be created on the target node, not on
+// the source node, and keep the target zone label in the snapshot ID.
+func (ts *configuredTestSuite) TestCreateSnapshotCrossZoneMixedCaseVolume() {
+	ts.fake.FailRequests("GET /storage/{storage}", fakeapi.WithFaultMessage("Permission check failed"))
+
+	tests := []struct {
+		msg        string
+		name       string
+		zone       string
+		expectedID string
+	}{
+		{
+			msg:        "ExactCaseTargetZone",
+			name:       "snap-cross",
+			zone:       "pve-1",
+			expectedID: "cluster-1/pve-1/local-lvm/vm-9999-snap-cross",
+		},
+		{
+			msg:        "MixedCaseTargetZone",
+			name:       "snap-mixed",
+			zone:       "PVE-1",
+			expectedID: "cluster-1/PVE-1/local-lvm/vm-9999-snap-mixed",
+		},
+	}
+
+	for _, testCase := range tests {
+		ts.Run(testCase.msg, func() {
+			resp, err := ts.s.CreateSnapshot(ts.T().Context(), &proto.CreateSnapshotRequest{
+				Name:           testCase.name,
+				SourceVolumeId: "cluster-1/pve-3/local-lvm/vm-9999-pvc-node3",
+				Parameters:     map[string]string{"zone": testCase.zone},
+			})
+			ts.Require().NoError(err)
+			ts.Require().Equal(testCase.expectedID, resp.GetSnapshot().GetSnapshotId())
+			ts.Require().Equal("cluster-1/pve-3/local-lvm/vm-9999-pvc-node3", resp.GetSnapshot().GetSourceVolumeId())
+			ts.Require().True(resp.GetSnapshot().GetReadyToUse())
+			ts.Require().Equal(csi.MinChunkSizeBytes, resp.GetSnapshot().GetSizeBytes())
+
+			volID := "local-lvm:vm-9999-" + testCase.name
+			ts.Require().True(ts.storageHasVolume("pve-1", "local-lvm", volID), "snapshot volume must exist on the target node pve-1")
+			ts.Require().False(ts.storageHasVolume("Pve-3", "local-lvm", volID), "snapshot volume must not be copied on the source node Pve-3")
 		})
 	}
 }

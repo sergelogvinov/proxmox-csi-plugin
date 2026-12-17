@@ -166,3 +166,35 @@ func TestPrepareReplication(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveNode(t *testing.T) {
+	t.Parallel()
+
+	nodes := []cluster.Resource{
+		{Node: "pve-1"},
+		{Node: "Pve-3"},
+	}
+
+	tests := []struct {
+		msg    string
+		zone   string
+		expect string
+		found  bool
+	}{
+		{msg: "Exact", zone: "pve-1", expect: "pve-1", found: true},
+		{msg: "UpperLabel", zone: "PVE-1", expect: "pve-1", found: true},
+		{msg: "LowerLabelUpperNode", zone: "pve-3", expect: "Pve-3", found: true},
+		{msg: "Missing", zone: "pve-99", found: false},
+		{msg: "Empty", zone: "", found: false},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.msg, func(t *testing.T) {
+			t.Parallel()
+
+			node, ok := resolveNode(nodes, testCase.zone)
+			assert.Equal(t, testCase.found, ok)
+			assert.Equal(t, testCase.expect, node)
+		})
+	}
+}

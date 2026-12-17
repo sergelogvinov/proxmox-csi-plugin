@@ -83,6 +83,20 @@ func findVMNode(ctx context.Context, cl *proxmoxrest.Client, vmid int) (string, 
 	return resources[0].Node, nil
 }
 
+// resolveNode returns the canonical Proxmox node name for a zone label.
+// Proxmox compares node names case-sensitively in API paths, while a
+// Kubernetes topology label may differ from the hostname only in case
+// (for example sw-hca-01 against SW-HCA-01).
+func resolveNode(nodes []pxcluster.Resource, zone string) (string, bool) {
+	for _, rs := range nodes {
+		if strings.EqualFold(rs.Node, zone) {
+			return rs.Node, true
+		}
+	}
+
+	return "", false
+}
+
 // findVMByNode searches every configured cluster for a VM whose name is
 // prefixed by node.Name and whose SMBIOS UUID matches the node's reported
 // SystemUUID. Narrowing by name first keeps UUID resolution cheap:
@@ -457,17 +471,27 @@ func createReplication(ctx context.Context, cl *proxmoxrest.Client, id int, vol 
 		schedule = params.ReplicateSchedule
 	}
 
+	nodes, err := cl.Cluster().Resources().List(ctx, pxcluster.ListFilter{Type: pxcluster.ResourceTypeNode})
+	if err != nil {
+		return err
+	}
+
 	for i, z := range strings.Split(params.ReplicateZones, ",") {
 		z = strings.TrimSpace(z)
 
-		if z == vol.Node() {
+		node, ok := resolveNode(nodes, z)
+		if !ok {
+			return fmt.Errorf("replicate zone %s not found in cluster", z)
+		}
+
+		if node == vol.Node() {
 			continue
 		}
 
 		opts := &replication.JobOptions{
 			ID:       fmt.Sprintf("%d-%d", id, i),
 			Type:     replication.TypeLocal,
-			Target:   z,
+			Target:   node,
 			Schedule: new(schedule),
 			Disable:  new(false),
 			Comment:  new("CSI Replication for Persistent Volume"),
