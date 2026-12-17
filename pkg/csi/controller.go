@@ -303,10 +303,19 @@ func (d *ControllerService) CreateVolume(ctx context.Context, request *csi.Creat
 				continue
 			}
 
+			// The entry the request asked for keeps the requested label
+			// spelling, so the PV's topology matches the caller's node label.
+			// Other storage nodes keep their Proxmox names; an exact-case
+			// request is unchanged.
+			zoneLabel := node
+			if strings.EqualFold(node, zone) {
+				zoneLabel = zone
+			}
+
 			topology = append(topology, &csi.Topology{
 				Segments: map[string]string{
 					corev1.LabelTopologyRegion: region,
-					corev1.LabelTopologyZone:   node,
+					corev1.LabelTopologyZone:   zoneLabel,
 				},
 			})
 		}

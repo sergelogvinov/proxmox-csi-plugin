@@ -57,6 +57,72 @@ func contentSource(sourceID string, fromSnapshot bool) *proto.VolumeContentSourc
 	}
 }
 
+// A shared-storage volume is reachable from every storage node, but node
+// affinity is case-sensitive: the topology entry the request named must keep
+// the caller's label spelling instead of the Proxmox node's (issue #674).
+// An exact-case request is unchanged.
+func (ts *configuredTestSuite) TestCreateVolumeSharedStorageKeepsRequestedZoneLabel() {
+	volcap := &proto.VolumeCapability{
+		AccessMode: &proto.VolumeCapability_AccessMode{
+			Mode: proto.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
+		},
+		AccessType: &proto.VolumeCapability_Mount{
+			Mount: &proto.VolumeCapability_MountVolume{
+				FsType: "ext4",
+			},
+		},
+	}
+
+	tests := []struct {
+		msg       string
+		name      string
+		requested string
+		expected  []string
+	}{
+		{
+			msg:       "ExactCaseUnchanged",
+			name:      "pvc-shared-exact",
+			requested: "pve-2",
+			expected:  []string{"pve-1", "pve-2"},
+		},
+		{
+			msg:       "MixedCaseKeepsRequestedLabel",
+			name:      "pvc-shared-mixed",
+			requested: "PVE-2",
+			expected:  []string{"pve-1", "PVE-2"},
+		},
+	}
+
+	for _, testCase := range tests {
+		ts.Run(testCase.msg, func() {
+			resp, err := ts.s.CreateVolume(ts.T().Context(), &proto.CreateVolumeRequest{
+				Name:               testCase.name,
+				Parameters:         map[string]string{"storage": "ceph"},
+				VolumeCapabilities: []*proto.VolumeCapability{volcap},
+				CapacityRange:      &proto.CapacityRange{RequiredBytes: 1 << 30},
+				AccessibilityRequirements: &proto.TopologyRequirement{
+					Preferred: []*proto.Topology{
+						{
+							Segments: map[string]string{
+								corev1.LabelTopologyRegion: "cluster-1",
+								corev1.LabelTopologyZone:   testCase.requested,
+							},
+						},
+					},
+				},
+			})
+			ts.Require().NoError(err)
+
+			zones := []string{}
+			for _, top := range resp.Volume.GetAccessibleTopology() {
+				zones = append(zones, top.GetSegments()[corev1.LabelTopologyZone])
+			}
+
+			ts.Require().ElementsMatch(testCase.expected, zones)
+		})
+	}
+}
+
 // Cloning a PVC on shared storage (Ceph RBD here). On real Proxmox, copying a volume
 // within the same shared storage returns without copying anything
 // (PVE::Storage::storage_migrate), so the clone can never be created. The fake API
