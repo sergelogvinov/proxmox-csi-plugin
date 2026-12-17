@@ -130,3 +130,20 @@ func TestCopyVolume(t *testing.T) {
 	assert.Equal(t, "storage:1000/vm-1000-disk-snap1.raw", copied.VolID())
 	assert.Equal(t, "region//storage/1000/vm-1000-disk-snap1.raw", copied.VolumeID())
 }
+
+func TestRestoredVolume(t *testing.T) {
+	v := volume.NewVolume("region", "zone", "storage", "vm-101-disk-0")
+	assert.False(t, v.Restored())
+
+	v.SetRestored("pvc-1")
+	assert.True(t, v.Restored())
+	assert.Equal(t, "region/zone/storage/vm-101-disk-0@restored-pvc-1", v.VolumeID())
+	assert.Equal(t, "vm-101-disk-0", v.PV())
+
+	p, err := volume.NewVolumeFromVolumeID(v.VolumeID())
+	assert.NoError(t, err)
+	assert.Equal(t, "pvc-1", p.RestoredPV())
+	assert.Equal(t, "vm-101-disk-0", p.Disk())
+	assert.Equal(t, "101", p.VMID())
+	assert.Equal(t, v.VolumeID(), p.VolumeID())
+}
