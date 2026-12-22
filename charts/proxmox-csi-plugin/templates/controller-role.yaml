@@ -8,7 +8,7 @@ metadata:
 rules:
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
-    verbs: ["get", "watch", "list", "delete", "update", "create"]
+    verbs: ["get", "list", "watch", "create", "update", "delete"]
 
   - apiGroups: ["storage.k8s.io"]
     resources: ["csistoragecapacities"]

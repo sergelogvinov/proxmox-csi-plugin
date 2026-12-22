@@ -784,39 +784,6 @@ func updateVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volu
 	return nil
 }
 
-func copyVolume(ctx context.Context, cl *proxmoxrest.Client, srcVol *volume.Volume, destVol *volume.Volume) error {
-	if srcVol.Node() == "" {
-		return errors.New("node is required")
-	}
-
-	if strings.Contains(destVol.Disk(), ".qcow2") {
-		return errors.New("volume disk must not be qcow2 format")
-	}
-
-	opts := &storage.CopyOptions{
-		Target: destVol.Disk(),
-	}
-
-	if srcVol.Node() != destVol.Node() && destVol.Node() != "" {
-		opts.TargetNode = destVol.Node()
-	}
-
-	task, err := cl.Nodes(srcVol.Node()).Storage().Content(srcVol.Storage()).Copy(ctx, srcVol.Disk(), opts)
-	if err != nil {
-		return fmt.Errorf("failed to copy pvc: %v, opts=%+v", err, opts)
-	}
-
-	if err := task.Wait(ctx, &tasks.WaitOptions{PollInterval: 15 * time.Second, Timeout: 4 * time.Minute}); err != nil {
-		if failed, ok := errors.AsType[*tasks.FailedError](err); ok {
-			return fmt.Errorf("failed to copy disk, exit status: %s", failed.ExitStatus)
-		}
-
-		return fmt.Errorf("unable to copy virtual machine disk: %w", err)
-	}
-
-	return nil
-}
-
 func waitAttachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volume.Volume) error {
 	err := retry.Constant(TaskTimeout*time.Second, retry.WithUnits(TaskStatusCheckInterval*time.Second)).Retry(func() error {
 		node, err := findVMNode(ctx, cl, id)

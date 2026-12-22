@@ -31,6 +31,9 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 )
 
+// ControllerNamespace is the namespace the controller runs in during tests.
+const ControllerNamespace = "csi-proxmox"
+
 // SetupFakeKubernetesClient returns a fake Kubernetes clientset seeded with the
 // nodes and persistent volumes shared by the CSI controller test suite.
 func SetupFakeKubernetesClient(t *testing.T) kubernetes.Interface {
@@ -197,11 +200,12 @@ func SetupFakeKubernetesClient(t *testing.T) kubernetes.Interface {
 // REST client at it. Returns the fake cluster so a test can drive fault
 // injection (e.g. Cluster.FailNode) directly. Region "cluster-2" (used only by
 // the CapMoxProvider test config) is left pointed at its static, unreachable
-// config URL: no test in this suite ever issues a request against it.
-func SetupFakeCluster(t *testing.T, pool *pxpool.ProxmoxPool) *fakeapi.Cluster {
+// config URL: no test in this suite ever issues a request against it. opts
+// are added to the fake cluster's options, e.g. fakeapi.WithManualTasks.
+func SetupFakeCluster(t *testing.T, pool *pxpool.ProxmoxPool, opts ...fakeapi.ClusterOption) *fakeapi.Cluster {
 	t.Helper()
 
-	cl := fakeapi.NewCluster(t, fakeapi.WithNodes("pve-1", "pve-2", "Pve-3"))
+	cl := fakeapi.NewCluster(t, append([]fakeapi.ClusterOption{fakeapi.WithNodes("pve-1", "pve-2", "Pve-3")}, opts...)...)
 
 	pve1, pve2, pve3 := cl.Node("pve-1"), cl.Node("pve-2"), cl.Node("Pve-3")
 

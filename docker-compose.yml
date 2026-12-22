@@ -11,6 +11,7 @@ services:
     environment:
       # NODE_NAME: worker-11
       KUBECONFIG: /etc/kubernetes/kubeconfig
+      NAMESPACE: csi-proxmox
     command:
       - "make"
       - "run"

@@ -40,6 +40,7 @@ import (
 	pxstorage "github.com/sergelogvinov/go-proxmox-rest/storage"
 	csiconfig "github.com/sergelogvinov/proxmox-csi-plugin/pkg/config"
 	"github.com/sergelogvinov/proxmox-csi-plugin/pkg/metrics"
+	"github.com/sergelogvinov/proxmox-csi-plugin/pkg/tools/kubernetes/copytask"
 	toolsproxmox "github.com/sergelogvinov/proxmox-csi-plugin/pkg/tools/proxmox"
 	utilsnode "github.com/sergelogvinov/proxmox-csi-plugin/pkg/utils/node"
 	volume "github.com/sergelogvinov/proxmox-csi-plugin/pkg/utils/volume"
@@ -81,6 +82,7 @@ type ControllerService struct {
 
 	storageCapacity *cache.Cache
 	vmLocks         *VMLocks
+	copyTasks       *copytask.Tracker
 }
 
 // NewControllerService returns a new controller service
@@ -103,6 +105,15 @@ func NewControllerService(kclient kubernetes.Interface, cloudConfig string) (*Co
 	}
 
 	d.Init()
+
+	namespace := copytask.Namespace()
+
+	d.copyTasks = copytask.New(kclient, namespace)
+	if !d.copyTasks.Recording() {
+		klog.InfoS("Controller namespace is unknown, disk copies are not tracked: set the NAMESPACE environment variable")
+	} else {
+		klog.V(2).InfoS("Tracking disk copies in Leases", "namespace", namespace)
+	}
 
 	return d, nil
 }
@@ -376,7 +387,31 @@ func (d *ControllerService) CreateVolume(ctx context.Context, request *csi.Creat
 
 	klog.V(5).InfoS("CreateVolume: creating volume", "cluster", region, "zone", zone, "volumeID", vol.VolumeID(), "size", volSizeBytes)
 
+	// Proxmox lists a copy's target before the copy has written it: a retry
+	// must not take a listed target for a finished copy.
+	if srcVol != nil {
+		if err = copyGRPCError(d.copyTasks.Check(ctx, cl, vol)); err != nil {
+			klog.V(3).InfoS("CreateVolume: volume copy is not finished", "cluster", region, "volumeID", vol.VolumeID(), "contentSourceID", srcVol.VolumeID(), "reason", err)
+
+			return nil, err
+		}
+	}
+
 	size, err := getVolumeSize(ctx, cl, vol)
+	if err == nil && srcVol != nil {
+		// The target is listed: check again for a copy claimed since the
+		// first check, so the readiness decision covers the target read.
+		if err = copyGRPCError(d.copyTasks.Check(ctx, cl, vol)); err != nil {
+			klog.V(3).InfoS("CreateVolume: volume copy is not finished", "cluster", region, "volumeID", vol.VolumeID(), "contentSourceID", srcVol.VolumeID(), "reason", err)
+
+			return nil, err
+		}
+
+		// A failed copy may have been removed since the read: read again,
+		// and copy again if the target is gone.
+		size, err = getVolumeSize(ctx, cl, vol)
+	}
+
 	if err != nil {
 		if err.Error() != ErrorNotFound {
 			klog.ErrorS(err, "CreateVolume: failed to check volume", "cluster", region, "volumeID", vol.VolumeID())
@@ -408,8 +443,8 @@ func (d *ControllerService) CreateVolume(ctx context.Context, request *csi.Creat
 				return nil, status.Errorf(codes.InvalidArgument, "storage mismatch: requested storage %s does not match snapshot storage %s", vol.Storage(), srcVol.Storage())
 			}
 
-			if err = copyVolume(ctx, cl, srcVol, vol); mc.ObserveRequest(err) != nil {
-				return nil, status.Error(codes.Internal, err.Error())
+			if err = copyGRPCError(d.copyTasks.Copy(ctx, cl, srcVol, vol)); mc.ObserveRequest(err) != nil {
+				return nil, err
 			}
 		} else {
 			if err = createVolume(ctx, cl, vol, volSizeBytes); mc.ObserveRequest(err) != nil {
@@ -509,6 +544,12 @@ func (d *ControllerService) DeleteVolume(ctx context.Context, request *csi.Delet
 		if status.Code(err) == codes.NotFound {
 			klog.V(3).InfoS("DeleteVolume: zone or volume not found", "volumeID", vol.VolumeID())
 
+			// A retry after the record of a deleted volume could not be
+			// dropped finishes the job here.
+			if err := d.settleDeletedCopy(ctx, "DeleteVolume", cl, vol); err != nil {
+				return nil, err
+			}
+
 			return &csi.DeleteVolumeResponse{}, nil
 		}
 
@@ -526,11 +567,21 @@ func (d *ControllerService) DeleteVolume(ctx context.Context, request *csi.Delet
 		}
 	}
 
+	// Note the copy recorded for the volume before deleting it, so that only
+	// that record is dropped afterwards, never a later claim of the target.
+	// The volume is deleted even when the record cannot be read.
+	copyClaim, copyErr := d.copyTasks.Lookup(ctx, vol)
+
 	mc := metrics.NewMetricContext("deleteVolume")
 	if err := toolsproxmox.DeleteStorageVolume(ctx, cl, node, vol.Storage(), vol.Disk()); mc.ObserveRequest(err) != nil {
 		klog.ErrorS(err, "DeleteVolume: failed to delete volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
 
 		return nil, status.Error(codes.Internal, fmt.Sprintf("failed to delete volume: %s, %v", vol.VolumeID(), err))
+	}
+
+	// A copy into the deleted volume, if one was recorded, is moot now.
+	if err := d.forgetCopy(ctx, "DeleteVolume", vol, copyClaim, copyErr); err != nil {
+		return nil, err
 	}
 
 	klog.V(3).InfoS("DeleteVolume: volume deleted", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
@@ -544,11 +595,11 @@ func (d *ControllerService) ControllerGetCapabilities(_ context.Context, _ *csi.
 
 	caps := make([]*csi.ControllerServiceCapability, 0, len(controllerCaps))
 
-	for _, cap := range controllerCaps {
+	for _, rpc := range controllerCaps {
 		c := &csi.ControllerServiceCapability{
 			Type: &csi.ControllerServiceCapability_Rpc{
 				Rpc: &csi.ControllerServiceCapability_RPC{
-					Type: cap,
+					Type: rpc,
 				},
 			},
 		}
@@ -927,7 +978,29 @@ func (d *ControllerService) CreateSnapshot(ctx context.Context, request *csi.Cre
 
 	klog.V(5).InfoS("CreateSnapshot", "storageConfig", storageConfig, "volumeID", vol.VolumeID(), "snapshotID", snapshotID.VolumeID(), "params", params)
 
+	// Proxmox lists a copy's target before the copy has written it: a retry
+	// must not report a listed target as a ready snapshot.
+	if err = copyGRPCError(d.copyTasks.Check(ctx, cl, snapshotID)); err != nil {
+		klog.V(3).InfoS("CreateSnapshot: snapshot copy is not finished", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "snapshotID", snapshotID.VolumeID(), "reason", err)
+
+		return nil, err
+	}
+
 	size, err := getVolumeSize(ctx, cl, snapshotID)
+	if err == nil {
+		// The target is listed: check again for a copy claimed since the
+		// first check, so the readiness decision covers the target read.
+		if err = copyGRPCError(d.copyTasks.Check(ctx, cl, snapshotID)); err != nil {
+			klog.V(3).InfoS("CreateSnapshot: snapshot copy is not finished", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "snapshotID", snapshotID.VolumeID(), "reason", err)
+
+			return nil, err
+		}
+
+		// A failed copy may have been removed since the read: read again,
+		// and copy again if the target is gone.
+		size, err = getVolumeSize(ctx, cl, snapshotID)
+	}
+
 	if err != nil {
 		if err.Error() != ErrorNotFound {
 			klog.ErrorS(err, "CreateSnapshot: failed to check volume", "cluster", vol.Cluster(), "snapshotID", snapshotID.VolumeID())
@@ -935,11 +1008,11 @@ func (d *ControllerService) CreateSnapshot(ctx context.Context, request *csi.Cre
 			return nil, status.Error(codes.Internal, err.Error())
 		}
 
-		err = copyVolume(ctx, cl, vol, snapshotID)
+		err = copyGRPCError(d.copyTasks.Copy(ctx, cl, vol, snapshotID))
 		if err != nil {
 			klog.ErrorS(err, "CreateSnapshot: failed to create snapshot", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "snapshotID", snapshotID.VolumeID())
 
-			return nil, status.Error(codes.Internal, err.Error())
+			return nil, err
 		}
 
 		size, err = getVolumeSize(ctx, cl, snapshotID)
@@ -984,6 +1057,12 @@ func (d *ControllerService) DeleteSnapshot(ctx context.Context, request *csi.Del
 		if status.Code(err) == codes.NotFound {
 			klog.V(3).InfoS("DeleteSnapshot: zone or volume not found", "volumeID", vol.VolumeID())
 
+			// A retry after the record of a deleted volume could not be
+			// dropped finishes the job here.
+			if err := d.settleDeletedCopy(ctx, "DeleteSnapshot", cl, vol); err != nil {
+				return nil, err
+			}
+
 			return &csi.DeleteSnapshotResponse{}, nil
 		}
 
@@ -1001,11 +1080,21 @@ func (d *ControllerService) DeleteSnapshot(ctx context.Context, request *csi.Del
 		}
 	}
 
+	// Note the copy recorded for the volume before deleting it, so that only
+	// that record is dropped afterwards, never a later claim of the target.
+	// The volume is deleted even when the record cannot be read.
+	copyClaim, copyErr := d.copyTasks.Lookup(ctx, vol)
+
 	mc := metrics.NewMetricContext("deleteVolume")
 	if err := toolsproxmox.DeleteStorageVolume(ctx, cl, node, vol.Storage(), vol.Disk()); mc.ObserveRequest(err) != nil {
 		klog.ErrorS(err, "DeleteSnapshot: failed to delete volume", "cluster", vol.Cluster(), "volumeName", vol.Disk())
 
 		return nil, status.Error(codes.Internal, fmt.Sprintf("failed to delete volume: %s", vol.Disk()))
+	}
+
+	// A copy into the deleted volume, if one was recorded, is moot now.
+	if err := d.forgetCopy(ctx, "DeleteSnapshot", vol, copyClaim, copyErr); err != nil {
+		return nil, err
 	}
 
 	klog.V(3).InfoS("DeleteSnapshot: snapshot deleted", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
@@ -1287,4 +1376,61 @@ func (d *ControllerService) checkVolume(ctx context.Context, vol *volume.Volume)
 	}
 
 	return size, nil
+}
+
+// copyGRPCError turns an error of a copytask.Tracker into a gRPC status:
+// Unavailable while the copy runs, so the sidecar retries, else Internal.
+func copyGRPCError(err error) error {
+	if err == nil {
+		return nil
+	}
+
+	if errors.Is(err, copytask.ErrRunning) {
+		return status.Error(codes.Unavailable, err.Error())
+	}
+
+	return status.Error(codes.Internal, err.Error())
+}
+
+// forgetCopy drops the copy record claim noted for vol before op deleted
+// it, or reports lookupErr, the failure to note it. A record that cannot
+// be dropped fails the request: its retry finds vol gone and drops the
+// record then (see settleDeletedCopy).
+func (d *ControllerService) forgetCopy(ctx context.Context, op string, vol *volume.Volume, claim *copytask.Claim, lookupErr error) error {
+	err := lookupErr
+	if err == nil {
+		err = d.copyTasks.Forget(ctx, claim)
+	}
+
+	if err != nil {
+		klog.ErrorS(err, op+": volume deleted, failed to delete copy task record", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
+
+		return status.Errorf(codes.Internal, "volume %s deleted, failed to delete its copy task record: %v", vol.VolumeID(), err)
+	}
+
+	return nil
+}
+
+// settleDeletedCopy settles the copy record left for vol, a volume op
+// found already deleted. The record may be a later copy's claim, so it
+// is not just dropped: a copy that ended is settled as Check settles it,
+// and while a copy runs the delete is retried, to delete what it writes.
+func (d *ControllerService) settleDeletedCopy(ctx context.Context, op string, cl *proxmoxrest.Client, vol *volume.Volume) error {
+	// A record of the same disk in another zone is not vol's to settle.
+	claim, err := d.copyTasks.Lookup(ctx, vol)
+	if err == nil && claim == nil {
+		return nil
+	}
+
+	if err == nil {
+		err = d.copyTasks.Check(ctx, cl, vol)
+	}
+
+	if _, failed := errors.AsType[*copytask.FailedError](err); err == nil || failed {
+		return nil
+	}
+
+	klog.ErrorS(err, op+": failed to settle copy task record", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
+
+	return copyGRPCError(err)
 }

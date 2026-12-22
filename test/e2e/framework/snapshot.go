@@ -21,7 +21,10 @@ package framework
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
+
+	"google.golang.org/grpc/codes"
 
 	volume "github.com/sergelogvinov/proxmox-csi-plugin/pkg/utils/volume"
 
@@ -155,7 +158,10 @@ func WaitForVolumeSnapshotReady(ctx context.Context, dynamicClient dynamic.Inter
 			return false, fmt.Errorf("volumesnapshot %s/%s has a malformed status.error.message: %w", namespace, name, err)
 		}
 
-		if found && msg != "" {
+		// The snapshotter records a call that timed out, or that the
+		// driver answered with Unavailable while its copy runs, and
+		// retries it: only a final error ends the wait.
+		if found && msg != "" && !isRetriedSnapshotError(msg) {
 			return false, fmt.Errorf("volumesnapshot %s/%s reported an error: %s", namespace, name, msg)
 		}
 
@@ -219,4 +225,23 @@ func WaitForVolumeSnapshotContentGone(ctx context.Context, dynamicClient dynamic
 	}
 
 	return nil
+}
+
+// isRetriedSnapshotError reports whether msg, a VolumeSnapshot's
+// status.error.message, carries a gRPC code external-snapshotter retries
+// on: the call timed out or the driver is not done yet.
+func isRetriedSnapshotError(msg string) bool {
+	for _, code := range []string{
+		codes.DeadlineExceeded.String(),
+		codes.Unavailable.String(),
+		codes.Canceled.String(),
+		codes.Aborted.String(),
+		codes.ResourceExhausted.String(),
+	} {
+		if strings.Contains(msg, "code = "+code+" ") {
+			return true
+		}
+	}
+
+	return false
 }

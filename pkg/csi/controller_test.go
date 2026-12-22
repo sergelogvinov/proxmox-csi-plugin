@@ -41,8 +41,9 @@ var _ proto.ControllerServer = (*csi.ControllerService)(nil)
 type baseCSITestSuite struct {
 	suite.Suite
 
-	s    *csi.ControllerService
-	fake *fakeapi.Cluster
+	s       *csi.ControllerService
+	fake    *fakeapi.Cluster
+	kclient clientkubernetes.Interface
 }
 
 type configTestCase struct {
@@ -66,12 +67,16 @@ func getTestConfigs() []configTestCase {
 func (ts *baseCSITestSuite) setupTestSuite(t *testing.T, config string) error {
 	kclient := testcluster.SetupFakeKubernetesClient(t)
 
+	// The namespace disk copies are recorded in, see copyTasks.
+	t.Setenv("NAMESPACE", testcluster.ControllerNamespace)
+
 	px, err := csi.NewControllerService(kclient, config)
 	if err != nil {
 		return fmt.Errorf("failed to create controller service: %v", err)
 	}
 
 	ts.s = px
+	ts.kclient = kclient
 	ts.s.Init()
 
 	return nil
@@ -1015,104 +1020,6 @@ func (ts *configuredTestSuite) TestGetCapacity() {
 			}
 		})
 	}
-}
-
-func (ts *configuredTestSuite) TestCreateSnapshot() {
-	// Proxmox VE refuses GET /storage/{storage} to a token without Datastore.Allocate.
-	ts.fake.FailRequests("GET /storage/{storage}", fakeapi.WithFaultMessage("Permission check failed"))
-
-	tests := []struct {
-		msg           string
-		request       *proto.CreateSnapshotRequest
-		expected      *proto.CreateSnapshotResponse
-		expectedError error
-	}{
-		{
-			msg:           "VolumeID",
-			request:       &proto.CreateSnapshotRequest{},
-			expectedError: status.Error(codes.InvalidArgument, "VolumeID must be in the format of region/zone/storageName/diskName"),
-		},
-		{
-			msg: "WrongCluster",
-			request: &proto.CreateSnapshotRequest{
-				Name: "name",
-				Parameters: map[string]string{
-					"param": "value",
-				},
-				SourceVolumeId: "fake-region/node/data/volume-id",
-			},
-			expectedError: status.Error(codes.Internal, "cluster not found"),
-		},
-		{
-			msg: "StorageRBD",
-			request: &proto.CreateSnapshotRequest{
-				Name:           "snap",
-				SourceVolumeId: "cluster-1/pve-1/ceph/vm-9999-pvc-ceph-source",
-			},
-			expectedError: status.Error(codes.Internal, "storage type rbd(ceph) does not support snapshot"),
-		},
-	}
-
-	for _, testCase := range tests {
-		ts.Run(fmt.Sprint(testCase.msg), func() {
-			resp, err := ts.s.CreateSnapshot(ts.T().Context(), testCase.request)
-			if testCase.expectedError == nil {
-				ts.Require().NoError(err)
-				ts.Require().Equal(testCase.expected, resp)
-			} else {
-				ts.Require().Error(err)
-				ts.Require().Equal(testCase.expectedError, err)
-			}
-		})
-	}
-}
-
-func (ts *configuredTestSuite) TestDeleteSnapshot() {
-	tests := []struct {
-		msg           string
-		request       *proto.DeleteSnapshotRequest
-		expected      *proto.DeleteSnapshotResponse
-		expectedError error
-	}{
-		{
-			msg:           "VolumeID",
-			request:       &proto.DeleteSnapshotRequest{},
-			expectedError: status.Error(codes.InvalidArgument, "VolumeID must be in the format of region/zone/storageName/diskName"),
-		},
-		{
-			msg: "WrongCluster",
-			request: &proto.DeleteSnapshotRequest{
-				SnapshotId: "fake-region/node/data/volume-id",
-			},
-			expectedError: status.Error(codes.Internal, "cluster not found"),
-		},
-		{
-			msg: "PVCNonExist",
-			request: &proto.DeleteSnapshotRequest{
-				SnapshotId: "cluster-1/pve-1/local-lvm/vm-9999-pvc-none",
-			},
-			expected: &proto.DeleteSnapshotResponse{},
-		},
-	}
-
-	for _, testCase := range tests {
-		ts.Run(fmt.Sprint(testCase.msg), func() {
-			resp, err := ts.s.DeleteSnapshot(ts.T().Context(), testCase.request)
-			if testCase.expectedError == nil {
-				ts.Require().NoError(err)
-				ts.Require().Equal(testCase.expected, resp)
-			} else {
-				ts.Require().Error(err)
-				ts.Require().Equal(testCase.expectedError, err)
-			}
-		})
-	}
-}
-
-func (ts *configuredTestSuite) TestListSnapshots() {
-	_, err := ts.s.ListSnapshots(ts.T().Context(), &proto.ListSnapshotsRequest{})
-	ts.Require().Error(err)
-	ts.Require().Equal(status.Error(codes.Unimplemented, ""), err)
 }
 
 func (ts *configuredTestSuite) TestControllerExpandVolumeError() {

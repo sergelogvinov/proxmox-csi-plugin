@@ -548,11 +548,11 @@ func (n *NodeService) NodeGetCapabilities(_ context.Context, _ *csi.NodeGetCapab
 
 	caps := make([]*csi.NodeServiceCapability, 0, len(nodeCaps))
 
-	for _, cap := range nodeCaps {
+	for _, rpc := range nodeCaps {
 		c := &csi.NodeServiceCapability{
 			Type: &csi.NodeServiceCapability_Rpc{
 				Rpc: &csi.NodeServiceCapability_RPC{
-					Type: cap,
+					Type: rpc,
 				},
 			},
 		}
