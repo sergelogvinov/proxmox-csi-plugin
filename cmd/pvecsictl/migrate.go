@@ -118,9 +118,24 @@ func (c *migrateCmd) runMigration(cmd *cobra.Command, args []string) (retErr err
 		return fmt.Errorf("persistentvolumeclaims %s is already on proxmox node %s", pvc, node)
 	}
 
+	// The restore VM owns the disk, and the volume ID rebuilt below would lose that.
+	if vol.Restored() {
+		return fmt.Errorf("persistentvolumeclaims %s was restored from a VM snapshot and cannot be moved", pvc)
+	}
+
 	cluster, err := c.pclient.Get(vol.Cluster())
 	if err != nil {
 		return fmt.Errorf("failed to get Proxmox cluster: %v", err)
+	}
+
+	// The storage deletes the VM snapshots of a volume with its old disk, which would leave VolumeSnapshots that restore nothing.
+	has, err := csi.HasVMSnapshots(ctx, cluster, vol)
+	if err != nil {
+		return fmt.Errorf("failed to list the VM snapshots of persistentvolumeclaims %s: %v", pvc, err)
+	}
+
+	if has {
+		return fmt.Errorf("persistentvolumeclaims %s has VM snapshots, delete them first", pvc)
 	}
 
 	// Fail fast, before anything is changed. The authoritative check follows the lock.

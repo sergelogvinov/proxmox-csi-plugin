@@ -21,6 +21,7 @@ package framework
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -32,6 +33,7 @@ import (
 	"github.com/sergelogvinov/go-proxmox-rest/nodes/tasks"
 	"github.com/sergelogvinov/go-proxmox-rest/task"
 	"github.com/sergelogvinov/proxmox-csi-plugin/pkg/config"
+	proxmoxcsi "github.com/sergelogvinov/proxmox-csi-plugin/pkg/csi"
 	volume "github.com/sergelogvinov/proxmox-csi-plugin/pkg/utils/volume"
 
 	corev1 "k8s.io/api/core/v1"
@@ -363,4 +365,21 @@ func DeleteVM(ctx context.Context, cl *proxmoxrest.Client, node string, vmID int
 	}
 
 	return nil
+}
+
+// VMSnapshotVMID returns the ID of the VM that holds the record of snap, a snapshot of snapshotType vm.
+func VMSnapshotVMID(snap *volume.Volume) (int, error) {
+	id, _, err := proxmoxcsi.ParseVMSnapshot(snap)
+
+	return id, err
+}
+
+// VMSnapshotRestoreVMID returns the ID of the restore VM that owns the disk of a restored volume.
+func VMSnapshotRestoreVMID(vol *volume.Volume) (int, error) {
+	return strconv.Atoi(vol.VMID())
+}
+
+// VMConfig returns the current config of the VM with the given id on node.
+func VMConfig(ctx context.Context, cl *proxmoxrest.Client, node string, vmID int) (*qemu.Config, error) {
+	return cl.Nodes(node).Qemu().Config(ctx, vmID, &qemu.ConfigOptions{Current: true})
 }
