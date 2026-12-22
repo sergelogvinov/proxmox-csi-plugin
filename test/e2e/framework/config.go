@@ -97,6 +97,12 @@ type Config struct {
 	// topology.kubernetes.io/region
 	SnapshotZone string
 
+	// SnapshotSize is the size of the source volume in the snapshot
+	// scenario. The volume is filled to 80% with random data, so a larger
+	// size makes the disk copies behind snapshot, restore and clone take
+	// longer - long enough to outlast a short sidecar --timeout.
+	SnapshotSize string
+
 	// NodePluginNamespace/NodePluginLabelSelector locate the CSI
 	// node-plugin DaemonSet pods, used to inspect host-level state
 	// (dm-crypt mappers) that isn't visible from inside a workload pod.
@@ -118,6 +124,7 @@ func LoadConfig() Config {
 		ProxmoxConfig:           os.Getenv("E2E_PROXMOX_CONFIG"),
 		NodeName:                os.Getenv("E2E_NODE_NAME"),
 		SnapshotZone:            os.Getenv("E2E_SNAPSHOT_ZONE"),
+		SnapshotSize:            getEnvDefault("E2E_SNAPSHOT_SIZE", "10Gi"),
 		NodePluginNamespace:     getEnvDefault("E2E_NODE_NAMESPACE", "csi-proxmox"),
 		NodePluginLabelSelector: getEnvDefault("E2E_NODE_LABEL_SELECTOR", "app.kubernetes.io/name=proxmox-csi-plugin,app.kubernetes.io/component=node"),
 		NodePluginContainer:     getEnvDefault("E2E_NODE_CONTAINER", "proxmox-csi-plugin-node"),

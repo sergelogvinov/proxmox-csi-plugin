@@ -19,6 +19,7 @@ limitations under the License.
 package snapshot
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -35,9 +36,9 @@ import (
 // from existing PVC" from docs/e2e.md: snapshot a single-replica
 // StatefulSet's PVC (known data written into it), wait for the snapshot to
 // become readyToUse, then restore it into two new standalone PVCs
-// (dataSource: VolumeSnapshot) - one at the source size, one larger, per
-// docs/volumesnapshot.md's note that a restore size must be >= the source's -
-// and confirm the restored data's checksum matches the source's in both
+// (dataSource: VolumeSnapshot) at the same time - one at the source size, one
+// larger, per docs/volumesnapshot.md's note that a restore size must be >= the
+// source's - and confirm the restored data's checksum matches the source's in both
 // cases. Also clones a PVC directly from the source (dataSource:
 // PersistentVolumeClaim, no snapshot involved) and confirms the same
 // data-integrity check. Finally confirms a Delete VolumeSnapshotClass
@@ -50,10 +51,21 @@ func TestVolumeSnapshotRestore(t *testing.T) {
 	const (
 		stsName      = "snapshot-source"
 		snapshotName = "snapshot-test"
-		sourceSize   = "1Gi"
-		largerSize   = "2Gi"
 		dataFile     = "/mnt/data.bin"
+		fillPercent  = 80
 	)
+
+	// The source size comes from E2E_SNAPSHOT_SIZE; the larger restore is
+	// 1Gi bigger, which is enough to exercise a restore above the source size
+	// without doubling the copy.
+	sourceQuantity, err := resource.ParseQuantity(f.Config.SnapshotSize)
+	require.NoError(err, "invalid E2E_SNAPSHOT_SIZE %q", f.Config.SnapshotSize)
+
+	largerQuantity := sourceQuantity.DeepCopy()
+	largerQuantity.Add(resource.MustParse("1Gi"))
+
+	sourceSize := sourceQuantity.String()
+	largerSize := largerQuantity.String()
 
 	stsClient := f.Client.Clientset.AppsV1().StatefulSets(f.Namespace)
 	pvcClient := f.Client.Clientset.CoreV1().PersistentVolumeClaims(f.Namespace)
@@ -74,7 +86,7 @@ func TestVolumeSnapshotRestore(t *testing.T) {
 	})
 
 	ctx, cancel := f.Context()
-	_, err := stsClient.Create(ctx, sts, metav1.CreateOptions{})
+	_, err = stsClient.Create(ctx, sts, metav1.CreateOptions{})
 
 	cancel()
 	require.NoError(err, "failed to create statefulset")
@@ -98,11 +110,16 @@ func TestVolumeSnapshotRestore(t *testing.T) {
 	require.NoError(err, "pvc %s never became bound", sourcePVCName)
 	require.Equal(proxmoxcsi.DriverName, sourcePV.Spec.CSI.Driver, "pv %s was not provisioned by this driver", sourcePV.Name)
 
-	f.Logf("writing 4Mi of random data into %s and hashing it", dataFile)
+	// Fill the volume to fillPercent of its full size so the snapshot, restore
+	// and clone paths have to copy a realistic amount of data, not just a few
+	// blocks.
+	fillMi := sourceQuantity.Value() * fillPercent / 100 / (1 << 20)
+
+	f.Logf("writing %dMi (%d%% of %s) of random data into %s and hashing it", fillMi, fillPercent, sourceSize, dataFile)
 
 	ctx, cancel = f.Context()
 	_, _, err = framework.ExecInPod(ctx, f.Client.RESTConfig, f.Client.Clientset, f.Namespace, sourcePodName, "alpine",
-		[]string{"sh", "-c", "dd if=/dev/urandom of=" + dataFile + " bs=1M count=4 2>/dev/null && sync"}, nil)
+		[]string{"sh", "-c", fmt.Sprintf("dd if=/dev/urandom of=%s bs=1M count=%d 2>/dev/null && sync", dataFile, fillMi)}, nil)
 
 	cancel()
 	require.NoError(err, "failed to write test data in pod %s", sourcePodName)
@@ -157,14 +174,20 @@ func TestVolumeSnapshotRestore(t *testing.T) {
 		snapshotName, snapStatus.BoundVolumeSnapshotContentName, snapStatus.RestoreSize.String())
 
 	// 3. Restore the snapshot into two PVCs - one at the source size, one
-	// larger - and confirm the data in each matches the source.
-	for _, restore := range []struct {
+	// larger - and confirm the data in each matches the source. Both PVCs and
+	// pods are created before waiting on either, so the two copies of the same
+	// snapshot run at the same time: with a sidecar timeout shorter than the
+	// copy, each restore is retried mid-copy while the other is still writing,
+	// and neither may come up on partially copied data.
+	restores := []struct {
 		suffix string
 		size   string
 	}{
 		{suffix: "same-size", size: sourceSize},
 		{suffix: "larger", size: largerSize},
-	} {
+	}
+
+	for _, restore := range restores {
 		restorePVCName := "snapshot-restore-" + restore.suffix
 		restorePodName := "snapshot-restore-" + restore.suffix
 
@@ -195,10 +218,17 @@ func TestVolumeSnapshotRestore(t *testing.T) {
 
 		cancel()
 		require.NoError(err, "failed to create restore pod %s", restorePodName)
+	}
+
+	restorePVs := map[string]string{}
+
+	for _, restore := range restores {
+		restorePVCName := "snapshot-restore-" + restore.suffix
+		restorePodName := "snapshot-restore-" + restore.suffix
 
 		done := f.Step("waiting for pod %s to be ready", restorePodName)
-		ctx, cancel = f.Context()
-		_, err = framework.WaitForPodReady(ctx, f.Client.Clientset, f.Namespace, restorePodName, f.Config.Timeout)
+		ctx, cancel := f.Context()
+		_, err := framework.WaitForPodReady(ctx, f.Client.Clientset, f.Namespace, restorePodName, f.Config.Timeout)
 
 		cancel()
 		done()
@@ -210,6 +240,12 @@ func TestVolumeSnapshotRestore(t *testing.T) {
 		cancel()
 		require.NoError(err, "restore pvc %s never became bound", restorePVCName)
 		require.NotEqual(sourcePV.Name, restorePV.Name, "restore pvc %s was bound to the source pv instead of a new one", restorePVCName)
+
+		if other, ok := restorePVs[restorePV.Name]; ok {
+			require.Failf("restores share a pv", "restore pvcs %s and %s were both bound to pv %s", other, restorePVCName, restorePV.Name)
+		}
+
+		restorePVs[restorePV.Name] = restorePVCName
 
 		wantSize := resource.MustParse(restore.size)
 		require.Equal(wantSize.Value(), restorePVCBound.Status.Capacity.Storage().Value(),
