@@ -57,6 +57,8 @@ type ClustersFeatures struct {
 	// ControllerVMID is the VM ID used by the controller for volume operations (e.g. volume naming).
 	// Default is 9999.
 	ControllerVMID int `yaml:"controllerVmID,omitempty"`
+	// ZFS enables native ZFS snapshots over SSH (optional).
+	ZFS *ZFSConfig `yaml:"zfs,omitempty"`
 }
 
 // ClustersConfig is proxmox multi-cluster cloud config.
