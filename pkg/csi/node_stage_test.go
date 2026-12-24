@@ -19,6 +19,7 @@ package csi
 import (
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -248,4 +249,149 @@ func TestNodeStageVolumeEncryptedProbeError(t *testing.T) {
 
 	m.AssertExpectations(t)
 	assert.Equal(t, 0, fakeExec.CommandCalls, "cryptsetup/blkid/mkfs must not run when the probe failed")
+}
+
+func newNodeUnstageTestRequest(stagingTargetPath string) *proto.NodeUnstageVolumeRequest {
+	return &proto.NodeUnstageVolumeRequest{
+		VolumeId:          "region/zone/storage/vm-9999-pvc-1",
+		StagingTargetPath: stagingTargetPath,
+	}
+}
+
+func TestNodeUnstageVolumeNotMounted(t *testing.T) {
+	t.Parallel()
+
+	// A staging path left over from a previous boot is a plain directory on the node filesystem.
+	stagingTargetPath := t.TempDir()
+
+	m, fakeExec := newNodeStageTestMounter()
+	m.On("UnmountPath", stagingTargetPath).Return(nil)
+
+	service := newNodeStageTestService(m)
+
+	resp, err := service.NodeUnstageVolume(t.Context(), newNodeUnstageTestRequest(stagingTargetPath))
+	assert.NoError(t, err)
+	assert.Equal(t, &proto.NodeUnstageVolumeResponse{}, resp)
+
+	m.AssertExpectations(t)
+	assert.Equal(t, 0, fakeExec.CommandCalls, "fstrim must not run on a path that is not mounted")
+}
+
+func TestNodeUnstageVolumeMounted(t *testing.T) {
+	t.Parallel()
+
+	stagingTargetPath, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fakeExec := &testingexec.FakeExec{ExactOrder: true}
+	fakeExec.CommandScript = []testingexec.FakeCommandAction{
+		func(cmd string, args ...string) exec.Cmd {
+			assert.Equal(t, []string{"fstrim", "-v", stagingTargetPath}, append([]string{cmd}, args...))
+
+			return testingexec.InitFakeCmd(&testingexec.FakeCmd{
+				CombinedOutputScript: []testingexec.FakeAction{
+					func() ([]byte, []byte, error) { return []byte("trimmed"), nil, nil },
+				},
+			}, cmd, args...)
+		},
+	}
+
+	m := &mount.MountMock{}
+	m.SetMounter(&mountutil.SafeFormatAndMount{
+		Interface: mountutil.NewFakeMounter([]mountutil.MountPoint{{Device: "/dev/sdx", Path: stagingTargetPath}}),
+		Exec:      exec.Interface(fakeExec),
+	})
+	m.On("UnmountPath", stagingTargetPath).Return(nil)
+
+	service := newNodeStageTestService(m)
+
+	resp, err := service.NodeUnstageVolume(t.Context(), newNodeUnstageTestRequest(stagingTargetPath))
+	assert.NoError(t, err)
+	assert.Equal(t, &proto.NodeUnstageVolumeResponse{}, resp)
+
+	m.AssertExpectations(t)
+	assert.Equal(t, 1, fakeExec.CommandCalls, "fstrim must run on a mounted staging path")
+}
+
+// unstageMountMock records GetMountFs calls and answers them with source, as findmnt --target would.
+type unstageMountMock struct {
+	*mount.MountMock
+
+	source          string
+	getMountFsCalls int
+}
+
+func (m *unstageMountMock) GetMountFs(string) ([]byte, error) {
+	m.getMountFsCalls++
+
+	return []byte(m.source + "\n"), nil
+}
+
+func TestNodeUnstageVolumeStalePathSkipsDeviceTeardown(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name              string
+		stagingTargetPath func(t *testing.T) string
+	}{
+		{
+			name:              "plain directory",
+			stagingTargetPath: func(t *testing.T) string { return t.TempDir() },
+		},
+		{
+			name:              "missing path",
+			stagingTargetPath: func(t *testing.T) string { return filepath.Join(t.TempDir(), "missing") },
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			stagingTargetPath := tt.stagingTargetPath(t)
+
+			base, fakeExec := newNodeStageTestMounter()
+			base.On("UnmountPath", stagingTargetPath).Return(nil)
+
+			// findmnt --target on a plain directory reports the filesystem that contains it, here an LVM root.
+			m := &unstageMountMock{MountMock: base, source: "/dev/mapper/vg-root"}
+			service := newNodeStageTestService(m)
+
+			resp, err := service.NodeUnstageVolume(t.Context(), newNodeUnstageTestRequest(stagingTargetPath))
+			assert.NoError(t, err)
+			assert.Equal(t, &proto.NodeUnstageVolumeResponse{}, resp)
+
+			base.AssertExpectations(t)
+			assert.Equal(t, 0, fakeExec.CommandCalls, "fstrim must not run on a path that is not mounted")
+			assert.Equal(t, 0, m.getMountFsCalls, "the device behind a path that is not mounted belongs to the node filesystem")
+		})
+	}
+}
+
+func TestNodeUnstageVolumeCorruptedMountKeepsDeviceTeardown(t *testing.T) {
+	t.Parallel()
+
+	stagingTargetPath := t.TempDir()
+
+	fakeExec := &testingexec.FakeExec{ExactOrder: true}
+	fakeMounter := mountutil.NewFakeMounter(nil)
+	fakeMounter.MountCheckErrors = map[string]error{stagingTargetPath: syscall.ENOTCONN}
+
+	base := &mount.MountMock{}
+	base.SetMounter(&mountutil.SafeFormatAndMount{Interface: fakeMounter, Exec: exec.Interface(fakeExec)})
+	base.On("UnmountPath", stagingTargetPath).Return(nil)
+
+	// Teardown writes /sys/block/<source>/device/state for real, so the source must not name a block device.
+	m := &unstageMountMock{MountMock: base, source: "devicepath"}
+	service := newNodeStageTestService(m)
+
+	resp, err := service.NodeUnstageVolume(t.Context(), newNodeUnstageTestRequest(stagingTargetPath))
+	assert.NoError(t, err)
+	assert.Equal(t, &proto.NodeUnstageVolumeResponse{}, resp)
+
+	base.AssertExpectations(t)
+	assert.Equal(t, 0, fakeExec.CommandCalls, "fstrim must not run on a corrupted mount")
+	assert.Equal(t, 1, m.getMountFsCalls, "a corrupted mount is still a mount, its device must be torn down")
 }

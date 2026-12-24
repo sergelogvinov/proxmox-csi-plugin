@@ -43,7 +43,6 @@ import (
 	"k8s.io/cloud-provider-openstack/pkg/util/mount"
 	"k8s.io/klog/v2"
 	mountutil "k8s.io/mount-utils"
-	"k8s.io/utils/exec"
 	utilpath "k8s.io/utils/path"
 )
 
@@ -263,22 +262,51 @@ func (n *NodeService) NodeUnstageVolume(_ context.Context, request *csi.NodeUnst
 	n.volumeLocks.Lock()
 	defer n.volumeLocks.Unlock()
 
-	cmd := exec.New().Command("fstrim", "-v", stagingTargetPath)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		klog.ErrorS(err, "NodeUnstageVolume: failed to trim filesystem", "path", stagingTargetPath)
-	} else {
-		klog.V(5).InfoS("NodeUnstageVolume: fstrim", "output", strings.TrimSpace(string(out)))
+	// A staging path left over from a previous boot is a plain directory on the node filesystem.
+	// fstrim and findmnt on it act on the filesystem that contains it, for example the node root
+	// filesystem, so neither trim nor device teardown may run for it.
+	notMnt, err := n.Mount.Mounter().IsLikelyNotMountPoint(stagingTargetPath)
+	mountChecked := err == nil
+
+	switch {
+	case err == nil:
+	case os.IsNotExist(err):
+		notMnt = true
+	default:
+		// A corrupted mount is still a mount, keep the device teardown but do not trim it.
+		klog.ErrorS(err, "NodeUnstageVolume: failed to check staging path", "path", stagingTargetPath)
+
+		notMnt = false
 	}
 
-	sourcePath, err := n.Mount.GetMountFs(stagingTargetPath)
-	if err != nil {
-		klog.ErrorS(err, "NodeUnstageVolume: failed to find mount file system", "path", stagingTargetPath)
+	var sourcePath []byte
+
+	if notMnt {
+		klog.V(4).InfoS("NodeUnstageVolume: staging path is not mounted, skipping fstrim and device teardown", "path", stagingTargetPath)
+	} else {
+		if mountChecked {
+			cmd := n.Mount.Mounter().Exec.Command("fstrim", "-v", stagingTargetPath)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				klog.ErrorS(err, "NodeUnstageVolume: failed to trim filesystem", "path", stagingTargetPath)
+			} else {
+				klog.V(5).InfoS("NodeUnstageVolume: fstrim", "output", strings.TrimSpace(string(out)))
+			}
+		}
+
+		sourcePath, err = n.Mount.GetMountFs(stagingTargetPath)
+		if err != nil {
+			klog.ErrorS(err, "NodeUnstageVolume: failed to find mount file system", "path", stagingTargetPath)
+		}
 	}
 
 	if err = n.Mount.UnmountPath(stagingTargetPath); err != nil {
 		klog.ErrorS(err, "NodeUnstageVolume: failed to unmount targetPath", "path", stagingTargetPath)
 
 		return nil, status.Errorf(codes.Internal, "Unmount of targetPath %s failed with error %v", stagingTargetPath, err)
+	}
+
+	if notMnt {
+		return &csi.NodeUnstageVolumeResponse{}, nil
 	}
 
 	// wait fsync to complete
