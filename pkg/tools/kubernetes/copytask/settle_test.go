@@ -206,3 +206,43 @@ func TestRecordSharedTargetNode(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "pve-2", rec.target.Node())
 }
+
+// A zone label may differ from its Proxmox node name in case. The record
+// holds the target's volume ID, whose zone is the label: a reloaded record
+// keeps the node the caller resolved, so the target is handled on the node
+// that holds it.
+func TestRecordZoneLabelKeepsCallerNode(t *testing.T) {
+	dst, err := volume.NewVolumeFromVolumeID("cluster-1/PVE-1/local-lvm/vm-9999-snap-label")
+	require.NoError(t, err)
+	dst.SetNode("pve-1")
+
+	tr := New(fake.NewClientset(), "csi-proxmox")
+	require.NoError(t, tr.records.claim(t.Context(), &record{target: dst, node: "pve-1", started: time.Now()}))
+
+	handle, err := volume.NewVolumeFromVolumeID(dst.VolumeID())
+	require.NoError(t, err)
+	handle.SetNode("pve-1")
+
+	rec, err := tr.records.get(t.Context(), handle)
+	require.NoError(t, err)
+	require.Equal(t, "pve-1", rec.target.Node())
+	require.Equal(t, "PVE-1", rec.target.Zone())
+}
+
+// The Lease name leaves out the zone: a caller for the same disk in another
+// zone does not move the recorded target to its own node.
+func TestRecordOtherZoneKeepsRecordedNode(t *testing.T) {
+	dst, err := volume.NewVolumeFromVolumeID("cluster-1/pve-2/local-lvm/vm-9999-snap-zone")
+	require.NoError(t, err)
+
+	tr := New(fake.NewClientset(), "csi-proxmox")
+	require.NoError(t, tr.records.claim(t.Context(), &record{target: dst, node: "pve-2", started: time.Now()}))
+
+	other, err := volume.NewVolumeFromVolumeID("cluster-1/pve-1/local-lvm/vm-9999-snap-zone")
+	require.NoError(t, err)
+
+	rec, err := tr.records.get(t.Context(), other)
+	require.NoError(t, err)
+	require.Equal(t, "pve-2", rec.target.Zone())
+	require.Equal(t, "pve-2", rec.target.Node())
+}

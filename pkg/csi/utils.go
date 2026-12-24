@@ -27,6 +27,8 @@ import (
 	"time"
 
 	"github.com/siderolabs/go-retry/retry"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	pxpool "github.com/sergelogvinov/go-proxmox-pool"
 	proxmoxrest "github.com/sergelogvinov/go-proxmox-rest"
@@ -81,6 +83,57 @@ func findVMNode(ctx context.Context, cl *proxmoxrest.Client, vmid int) (string, 
 	}
 
 	return resources[0].Node, nil
+}
+
+// resolveNode returns the Proxmox node name a zone label refers to.
+// Kubernetes labels may differ from the Proxmox hostname in case only
+// (sw-hca-01 against SW-HCA-01), while Proxmox API paths are case-sensitive:
+// the pool matches the name case-insensitively, prefers an exact-case match,
+// and reports a name matching several nodes as pxpool.ErrAmbiguousNode.
+// Errors are gRPC status errors; kind names the label in their messages.
+func resolveNode(ctx context.Context, px *pxpool.ProxmoxPool, region, zone, kind string) (string, error) {
+	rs, err := px.Cluster(region).Get(ctx, pxpool.ResourceKindNode, zone)
+	if err == nil {
+		return rs.Node, nil
+	}
+
+	switch {
+	case errors.Is(err, pxpool.ErrResourceNotFound):
+		// The node listing is cached: a node that joined since it was
+		// filled is missing from it. Callers take NotFound for a volume
+		// that is gone, so ask the live listing before reporting it.
+		joined, err := joinedNode(ctx, px, region, zone)
+		if err != nil {
+			return "", status.Error(codes.Internal, err.Error())
+		}
+
+		if joined {
+			return "", status.Errorf(codes.Unavailable, "%s %s is not yet in the cached node list of cluster %s, retry later", kind, zone, region)
+		}
+
+		return "", status.Errorf(codes.NotFound, "%s %s not found in cluster %s", kind, zone, region)
+	case errors.Is(err, pxpool.ErrAmbiguousNode):
+		return "", status.Errorf(codes.FailedPrecondition, "%s %s matches several nodes in cluster %s by case only: %v", kind, zone, region, err)
+	default:
+		return "", status.Error(codes.Internal, err.Error())
+	}
+}
+
+// joinedNode reports whether the live node listing of region has a node
+// named zone, ignoring case. Which node the name means is left to the pool
+// once its cache has the node.
+func joinedNode(ctx context.Context, px *pxpool.ProxmoxPool, region, zone string) (bool, error) {
+	cl, err := px.Get(region)
+	if err != nil {
+		return false, err
+	}
+
+	nodes, err := cl.Cluster().Resources().List(ctx, pxcluster.ListFilter{Type: pxcluster.ResourceTypeNode})
+	if err != nil {
+		return false, fmt.Errorf("failed to list nodes of cluster %s: %w", region, err)
+	}
+
+	return slices.ContainsFunc(nodes, func(rs pxcluster.Resource) bool { return strings.EqualFold(rs.Node, zone) }), nil
 }
 
 // findVMByNode searches every configured cluster for a VM whose name is
@@ -443,7 +496,10 @@ func prepareReplication(ctx context.Context, cl *proxmoxrest.Client, node string
 	return id, nil
 }
 
-func createReplication(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volume.Volume, params StorageParameters) error {
+// createReplication attaches vol for replication and creates a replication
+// job to each target node. targets are Proxmox node names, resolved from the
+// replicate zones in their order, which numbers the job IDs.
+func createReplication(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volume.Volume, targets []string, params StorageParameters) error {
 	cfg := map[string]string{
 		"replicate": "1",
 		"backup":    "1",
@@ -457,17 +513,15 @@ func createReplication(ctx context.Context, cl *proxmoxrest.Client, id int, vol 
 		schedule = params.ReplicateSchedule
 	}
 
-	for i, z := range strings.Split(params.ReplicateZones, ",") {
-		z = strings.TrimSpace(z)
-
-		if z == vol.Node() {
+	for i, node := range targets {
+		if node == vol.Node() {
 			continue
 		}
 
 		opts := &replication.JobOptions{
 			ID:       fmt.Sprintf("%d-%d", id, i),
 			Type:     replication.TypeLocal,
-			Target:   z,
+			Target:   node,
 			Schedule: new(schedule),
 			Disable:  new(false),
 			Comment:  new("CSI Replication for Persistent Volume"),

@@ -18,10 +18,14 @@ package csi
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
+	pxpool "github.com/sergelogvinov/go-proxmox-pool"
 	"github.com/sergelogvinov/go-proxmox-rest/cluster"
 	"github.com/sergelogvinov/go-proxmox-rest/fakeapi"
 	"github.com/sergelogvinov/go-proxmox-rest/nodes/lxc"
@@ -165,4 +169,69 @@ func TestPrepareReplication(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestResolveNode(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		msg    string
+		nodes  []string
+		zone   string
+		expect string
+		code   codes.Code
+	}{
+		{msg: "Exact", nodes: []string{"pve-1", "Pve-3"}, zone: "pve-1", expect: "pve-1"},
+		{msg: "UpperLabel", nodes: []string{"pve-1", "Pve-3"}, zone: "PVE-1", expect: "pve-1"},
+		{msg: "LowerLabelUpperNode", nodes: []string{"pve-1", "Pve-3"}, zone: "pve-3", expect: "Pve-3"},
+		{msg: "ExactCaseWins", nodes: []string{"pve-1", "PVE-1"}, zone: "PVE-1", expect: "PVE-1"},
+		{msg: "Ambiguous", nodes: []string{"pve-1", "PVE-1"}, zone: "Pve-1", code: codes.FailedPrecondition},
+		{msg: "Missing", nodes: []string{"pve-1"}, zone: "pve-99", code: codes.NotFound},
+		{msg: "Empty", nodes: []string{"pve-1"}, zone: "", code: codes.NotFound},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.msg, func(t *testing.T) {
+			t.Parallel()
+
+			fake := fakeapi.NewCluster(t, fakeapi.WithNodes(testCase.nodes...))
+
+			px, err := pxpool.NewProxmoxPool([]*pxpool.ClusterConfig{{Name: "cluster-1", URL: "https://127.0.0.1:8006/api2/json", TokenID: "id", TokenSecret: "secret"}})
+			require.NoError(t, err)
+			px.Set("cluster-1", fake.Client(t))
+
+			node, err := resolveNode(t.Context(), px, "cluster-1", testCase.zone, "zone")
+			assert.Equal(t, testCase.code, status.Code(err), "error: %v", err)
+			assert.Equal(t, testCase.expect, node)
+		})
+	}
+}
+
+// A node that joined after the cached node listing was filled is not
+// reported missing: the caller gets a retryable error until the cache
+// catches up, so DeleteVolume or ControllerUnpublishVolume does not take
+// the volume for gone.
+func TestResolveNodeStaleCache(t *testing.T) {
+	t.Parallel()
+
+	px, err := pxpool.NewProxmoxPool(
+		[]*pxpool.ClusterConfig{{Name: "cluster-1", URL: "https://127.0.0.1:8006/api2/json", TokenID: "id", TokenSecret: "secret"}},
+		pxpool.WithCacheTTL(pxpool.ResourceKindNode, time.Hour),
+	)
+	require.NoError(t, err)
+
+	px.Set("cluster-1", fakeapi.NewCluster(t, fakeapi.WithNodes("pve-1")).Client(t))
+
+	node, err := resolveNode(t.Context(), px, "cluster-1", "pve-1", "zone")
+	require.NoError(t, err)
+	assert.Equal(t, "pve-1", node)
+
+	// The cluster gains PVE-2, the cached listing does not have it yet.
+	px.Set("cluster-1", fakeapi.NewCluster(t, fakeapi.WithNodes("pve-1", "PVE-2")).Client(t))
+
+	_, err = resolveNode(t.Context(), px, "cluster-1", "pve-2", "zone")
+	assert.Equal(t, codes.Unavailable, status.Code(err), "error: %v", err)
+
+	_, err = resolveNode(t.Context(), px, "cluster-1", "pve-99", "zone")
+	assert.Equal(t, codes.NotFound, status.Code(err), "error: %v", err)
 }

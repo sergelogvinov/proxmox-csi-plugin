@@ -112,8 +112,8 @@ github.com/prometheus/procfs v0.23.0/go.mod h1:3AVXO0FqLafyYFU/V/IQRZlC8Rgqz8Dm/
 github.com/rogpeppe/go-internal v1.14.1 h1:UQB4HGPB6osV0SQTLymcB4TgvyWu6ZyliaW0tI/otEQ=
 github.com/rogpeppe/go-internal v1.14.1/go.mod h1:MaRKkUm5W0goXpeCfT7UZI6fk/L7L7so1lCWt35ZSgc=
 github.com/russross/blackfriday/v2 v2.1.0/go.mod h1:+Rmxgy9KzJVeS9/2gXHxylqXiyQDYRxCVz55jmeOWTM=
-github.com/sergelogvinov/go-proxmox-pool v0.3.0 h1:apGziQ7fWMl3gR/hwy9+Hgp98ckTkuXRIAbAuWfEQRA=
-github.com/sergelogvinov/go-proxmox-pool v0.3.0/go.mod h1:LI+6k5tOgjRIin9pN41feLu9g9//D489sbL4l1IO50E=
+github.com/sergelogvinov/go-proxmox-pool v0.3.1-0.20261223095542-8f194eb5d419 h1:bbBB3dMnGwueC8y4K97pZ5BqM+A0E3wS4D3bqi8QueA=
+github.com/sergelogvinov/go-proxmox-pool v0.3.1-0.20261223095542-8f194eb5d419/go.mod h1:+RPkHjdmyWSqMG+cbMznGoZXu5Ce/YohFXOj/tKDvRM=
 github.com/sergelogvinov/go-proxmox-rest v0.3.0 h1:HIM4VizUqTeeD+6INkcgOsi9vlbNpps9RBQ2EJLfwuA=
 github.com/sergelogvinov/go-proxmox-rest v0.3.0/go.mod h1:hVDS9Gq86JP9bpcD1H6IAda/QXJqZvuY06UhHiXJwEk=
 github.com/siderolabs/go-blockdevice v0.4.8 h1:KfdWvIx0Jft5YVuCsFIJFwjWEF1oqtzkgX9PeU9cX4c=

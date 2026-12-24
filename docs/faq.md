@@ -20,9 +20,11 @@ Make sure that other kubernetes components like CNI can handle the node labels c
 
 ## Does the zone label have to match the Proxmox node name exactly?
 
-Yes. The `topology.kubernetes.io/zone` label must match the Proxmox node hostname exactly, including case.
-Proxmox compares node names in API requests case-sensitively, so if the Proxmox node is `PVE-01`, the label must be `PVE-01`, not `pve-01`.
-A mismatch causes errors like `hostname lookup 'pve-01' failed` or `zone pve-01 not found in cluster`.
+Not exactly: a difference in letter case only is accepted, but the label must still name an existing Proxmox node.
+If the Proxmox node is `PVE-01`, a `topology.kubernetes.io/zone` label of `pve-01` is matched to that node and the plugin uses `PVE-01` in Proxmox API requests.
+The label itself is kept unchanged in PV topology and volume IDs, so `pve-01` stays in those values.
+An unknown label, such as `pve-99` when no such node exists, returns a `NotFound` error like `zone pve-99 not found in cluster`.
+If several Proxmox nodes differ only in case (`pve-01` and `PVE-01`), a label with the exact spelling of one of them picks that node, and any other spelling is rejected as ambiguous.
 
 ## Create a PV/PVC with already existing disk
 

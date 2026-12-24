@@ -36,7 +36,6 @@ import (
 
 	pxpool "github.com/sergelogvinov/go-proxmox-pool"
 	proxmoxrest "github.com/sergelogvinov/go-proxmox-rest"
-	"github.com/sergelogvinov/go-proxmox-rest/cluster"
 	pxstorage "github.com/sergelogvinov/go-proxmox-rest/storage"
 	csiconfig "github.com/sergelogvinov/proxmox-csi-plugin/pkg/config"
 	"github.com/sergelogvinov/proxmox-csi-plugin/pkg/metrics"
@@ -57,6 +56,10 @@ const (
 
 	// resizeRequired is the key for the volume context parameter to indicate whether resize is required after restore from snapshot
 	resizeRequired = "resizeRequired"
+
+	// nodeCacheTTL is how long the Proxmox node list, which zone labels are
+	// resolved against, is cached.
+	nodeCacheTTL = 30 * time.Second
 )
 
 var controllerCaps = []csi.ControllerServiceCapability_RPC_Type{
@@ -92,7 +95,9 @@ func NewControllerService(kclient kubernetes.Interface, cloudConfig string) (*Co
 		return nil, fmt.Errorf("failed to read config: %v", err)
 	}
 
-	px, err := pxpool.NewProxmoxPool(cfg.Clusters)
+	px, err := pxpool.NewProxmoxPool(cfg.Clusters,
+		pxpool.WithCacheTTL(pxpool.ResourceKindNode, nodeCacheTTL),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create proxmox cluster client: %v", err)
 	}
@@ -277,6 +282,16 @@ func (d *ControllerService) CreateVolume(ctx context.Context, request *csi.Creat
 		zone = zones[0]
 	}
 
+	// The zone label may differ from the Proxmox node name in case only:
+	// the label stays in the topology and the volume ID, API calls use the
+	// node name.
+	zoneNode, err := resolveNode(ctx, d.pxpool, region, zone, "zone")
+	if err != nil {
+		klog.ErrorS(err, "CreateVolume: failed to resolve zone", "cluster", region, "zone", zone)
+
+		return nil, err
+	}
+
 	topology := []*csi.Topology{
 		{
 			Segments: map[string]string{
@@ -299,10 +314,17 @@ func (d *ControllerService) CreateVolume(ctx context.Context, request *csi.Creat
 				continue
 			}
 
+			// The requested zone's node keeps the label's spelling, so the
+			// PV's topology matches the node label the request came from.
+			zoneLabel := node
+			if node == zoneNode {
+				zoneLabel = zone
+			}
+
 			topology = append(topology, &csi.Topology{
 				Segments: map[string]string{
 					corev1.LabelTopologyRegion: region,
-					corev1.LabelTopologyZone:   node,
+					corev1.LabelTopologyZone:   zoneLabel,
 				},
 			})
 		}
@@ -318,6 +340,8 @@ func (d *ControllerService) CreateVolume(ctx context.Context, request *csi.Creat
 
 	id := d.vmID
 
+	var replicateNodes []string
+
 	if params.Replicate {
 		if storageConfig.Type != "zfspool" {
 			return nil, status.Error(codes.Internal, "error: storage type is not zfs in replication mode")
@@ -327,25 +351,20 @@ func (d *ControllerService) CreateVolume(ctx context.Context, request *csi.Creat
 			return nil, status.Error(codes.InvalidArgument, "parameter replicateZones must be provided in replication mode")
 		}
 
-		nodes, err := cl.Cluster().Resources().List(ctx, cluster.ListFilter{Type: cluster.ResourceTypeNode})
-		if err != nil {
-			klog.ErrorS(err, "CreateVolume: failed to list cluster nodes", "cluster", region)
-
-			return nil, status.Error(codes.Internal, err.Error())
-		}
-
 		for z := range strings.SplitSeq(params.ReplicateZones, ",") {
 			z = strings.TrimSpace(z)
 
-			if !slices.ContainsFunc(nodes, func(rs cluster.Resource) bool { return rs.Node == z }) {
-				err := status.Errorf(codes.NotFound, "replicate zone %s not found in cluster %s", z, region)
-				klog.ErrorS(err, "CreateVolume: replicate zone not found", "cluster", region, "zone", z)
+			node, err := resolveNode(ctx, d.pxpool, region, z, "replicate zone")
+			if err != nil {
+				klog.ErrorS(err, "CreateVolume: failed to resolve replicate zone", "cluster", region, "zone", z)
 
 				return nil, err
 			}
+
+			replicateNodes = append(replicateNodes, node)
 		}
 
-		id, err = prepareReplication(ctx, cl, zone, pvc, d.vmID)
+		id, err = prepareReplication(ctx, cl, zoneNode, pvc, d.vmID)
 		if err != nil {
 			klog.ErrorS(err, "CreateVolume: failed to prepare replication", "cluster", region, "zone", zone)
 
@@ -384,6 +403,7 @@ func (d *ControllerService) CreateVolume(ctx context.Context, request *csi.Creat
 	}
 
 	vol := volume.NewVolume(region, zone, params.StorageID, fmt.Sprintf("vm-%d-%s", id, pvc), format)
+	vol.SetNode(zoneNode)
 
 	klog.V(5).InfoS("CreateVolume: creating volume", "cluster", region, "zone", zone, "volumeID", vol.VolumeID(), "size", volSizeBytes)
 
@@ -491,7 +511,7 @@ func (d *ControllerService) CreateVolume(ctx context.Context, request *csi.Creat
 	volumeID := vol.VolumeID()
 
 	if params.Replicate {
-		err = createReplication(ctx, cl, id, vol, params)
+		err = createReplication(ctx, cl, id, vol, replicateNodes, params)
 		if err != nil {
 			klog.ErrorS(err, "CreateVolume: failed to create replication", "cluster", region, "volumeID", vol.VolumeID(), "vmID", id)
 
@@ -848,6 +868,13 @@ func (d *ControllerService) GetCapacity(ctx context.Context, request *csi.GetCap
 			zone = zones[0]
 		}
 
+		node, err := resolveNode(ctx, d.pxpool, region, zone, "zone")
+		if err != nil {
+			klog.ErrorS(err, "GetCapacity: failed to resolve zone", "cluster", region, "zone", zone)
+
+			return nil, err
+		}
+
 		availableCapacity := int64(0)
 		key := strings.Join([]string{region, zone, storageID}, "/")
 
@@ -860,7 +887,7 @@ func (d *ControllerService) GetCapacity(ctx context.Context, request *csi.GetCap
 		if availableCapacity == 0 {
 			mc := metrics.NewMetricContext("storageStatus")
 
-			storageStatus, err := cl.Nodes(zone).Storage().Status(ctx, storageID)
+			storageStatus, err := cl.Nodes(node).Storage().Status(ctx, storageID)
 			if mc.ObserveRequest(err) != nil {
 				klog.ErrorS(err, "GetCapacity: failed to get storage status", "cluster", region, "storageID", storageID, "storageConfig", storageConfig)
 
@@ -964,16 +991,23 @@ func (d *ControllerService) CreateSnapshot(ctx context.Context, request *csi.Cre
 	snapshotID := vol.CopyVolume(fmt.Sprintf("vm-%d-%s", d.vmID, name))
 
 	if params["zone"] != "" {
-		if len(storageConfig.Nodes) > 0 {
-			if !slices.Contains(storageConfig.Nodes, params["zone"]) {
-				err = status.Error(codes.InvalidArgument, "zone specified in parameters is not valid for the storage")
-				klog.ErrorS(err, "CreateSnapshot: invalid zone in parameters", "cluster", vol.Cluster(), "storageID", vol.Storage(), "zone", params["zone"])
+		targetNode, zoneErr := resolveNode(ctx, d.pxpool, vol.Cluster(), params["zone"], "zone")
+		if zoneErr != nil {
+			klog.ErrorS(zoneErr, "CreateSnapshot: failed to resolve zone in parameters", "cluster", vol.Cluster(), "zone", params["zone"])
 
-				return nil, err
-			}
+			return nil, zoneErr
 		}
 
+		if len(storageConfig.Nodes) > 0 && !slices.Contains(storageConfig.Nodes, targetNode) {
+			zoneErr := status.Error(codes.InvalidArgument, "zone specified in parameters is not valid for the storage")
+			klog.ErrorS(zoneErr, "CreateSnapshot: invalid zone in parameters", "cluster", vol.Cluster(), "storageID", vol.Storage(), "zone", params["zone"])
+
+			return nil, zoneErr
+		}
+
+		// The label stays in the snapshot ID, the copy goes to its node.
 		snapshotID.SetZone(params["zone"])
+		snapshotID.SetNode(targetNode)
 	}
 
 	klog.V(5).InfoS("CreateSnapshot", "storageConfig", storageConfig, "volumeID", vol.VolumeID(), "snapshotID", snapshotID.VolumeID(), "params", params)
@@ -1324,14 +1358,14 @@ func (d *ControllerService) checkVolume(ctx context.Context, vol *volume.Volume)
 	}
 
 	if vol.Zone() != "" {
-		nodes, err := cl.Cluster().Resources().List(ctx, cluster.ListFilter{Type: cluster.ResourceTypeNode})
+		node, err := resolveNode(ctx, d.pxpool, vol.Cluster(), vol.Zone(), "zone")
 		if err != nil {
-			return 0, status.Error(codes.Internal, err.Error())
+			return 0, err
 		}
 
-		if !slices.ContainsFunc(nodes, func(rs cluster.Resource) bool { return rs.Node == vol.Zone() }) {
-			return 0, status.Errorf(codes.NotFound, "zone %s not found in cluster %s", vol.Zone(), vol.Cluster())
-		}
+		// The zone label stays in the volume ID, Proxmox API calls use the
+		// node name.
+		vol.SetNode(node)
 	}
 
 	// Check shared storage volumes across all nodes in the cluster

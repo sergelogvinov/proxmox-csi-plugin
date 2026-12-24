@@ -11,7 +11,7 @@ require (
 	github.com/golang/protobuf v1.5.4
 	github.com/kubernetes-csi/csi-lib-utils v0.25.0
 	github.com/patrickmn/go-cache v2.1.0+incompatible
-	github.com/sergelogvinov/go-proxmox-pool v0.3.0
+	github.com/sergelogvinov/go-proxmox-pool v0.3.1-0.20261223095542-8f194eb5d419
 	github.com/sergelogvinov/go-proxmox-rest v0.3.0
 	github.com/siderolabs/go-blockdevice v0.4.8
 	github.com/siderolabs/go-retry v0.3.3

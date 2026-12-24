@@ -161,16 +161,20 @@ func (l *leases) get(ctx context.Context, target *volume.Volume) (*record, error
 
 	// The record names the target it was claimed for: a handle without a
 	// zone, as DeleteVolume gets for a shared volume, is resolved to it.
-	// A zone-free ID names no node: keep the node the caller resolved, or
-	// the copy's node, which is the target's.
+	// A parsed ID takes its zone label for the node, which may differ from
+	// the Proxmox node name in case: keep the node the caller resolved for
+	// the same zone. The Lease name leaves out the zone, so a caller for
+	// another zone does not move the record's target. A zone-free ID names
+	// no node: without one from the caller, take the copy's node, which is
+	// the target's.
 	if recorded, err := volume.NewVolumeFromVolumeID(lease.Annotations[TargetAnnotation]); err == nil {
-		if recorded.Node() == "" {
-			node := target.Node()
-			if node == "" {
-				node = lease.Annotations[NodeAnnotation]
-			}
+		sameZone := recorded.Zone() == "" || recorded.Zone() == target.Zone()
 
-			recorded.SetNode(node)
+		switch {
+		case sameZone && target.Node() != "":
+			recorded.SetNode(target.Node())
+		case recorded.Node() == "":
+			recorded.SetNode(lease.Annotations[NodeAnnotation])
 		}
 
 		target = recorded
