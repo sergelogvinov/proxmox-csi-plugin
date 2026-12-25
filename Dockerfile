@@ -38,7 +38,7 @@ ENTRYPOINT ["/bin/proxmox-csi-controller"]
 
 ########################################
 
-FROM --platform=${TARGETARCH} debian:13.7 AS tools
+FROM --platform=${TARGETARCH} debian:13.8 AS tools
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
