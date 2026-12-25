@@ -5,6 +5,16 @@
 
 * enable support for capmox ([6145c7d](https://github.com/sergelogvinov/proxmox-csi-plugin/commit/6145c7d91cfc47c131ac453e2a90a915e5694b2b))
 
+## [0.23.1](https://github.com/sergelogvinov/proxmox-csi-plugin/compare/v0.23.0...v0.23.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* apply volume attributes class parameters on every publish ([8c7bbbb](https://github.com/sergelogvinov/proxmox-csi-plugin/commit/8c7bbbbec7d02afdc0930e5b2991366426ff9a81))
+* match zone labels to node names case-insensitively ([208dcd1](https://github.com/sergelogvinov/proxmox-csi-plugin/commit/208dcd121edfe0432854b7986fa111c21f8530a3)), refs [#674](https://github.com/sergelogvinov/proxmox-csi-plugin/issues/674)
+* report a copied volume only after the copy ends ([7876604](https://github.com/sergelogvinov/proxmox-csi-plugin/commit/78766049690e2b64f9eb301a7ccbe92264256374))
+* skip fstrim in NodeUnstageVolume when staging path is not mounted ([fc1cd5b](https://github.com/sergelogvinov/proxmox-csi-plugin/commit/fc1cd5bccf4a37a730ecb77871f0df74d7f4adc5)), refs [#728](https://github.com/sergelogvinov/proxmox-csi-plugin/issues/728)
+
 ## [0.23.0](https://github.com/sergelogvinov/proxmox-csi-plugin/compare/v0.22.1...v0.23.0) (2026-11-30)
 
 
