@@ -28,9 +28,9 @@ import (
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/kubernetes-csi/csi-lib-utils/protosanitizer"
-	"github.com/siderolabs/go-blockdevice/blockdevice/encryption"
-	luks "github.com/siderolabs/go-blockdevice/blockdevice/encryption/luks"
 	"github.com/siderolabs/go-blockdevice/blockdevice/filesystem"
+	"github.com/siderolabs/go-blockdevice/v2/encryption"
+	luks "github.com/siderolabs/go-blockdevice/v2/encryption/luks"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -94,7 +94,7 @@ func NewNodeService(nodeID string, clientSet kubernetes.Interface) *NodeService 
 // NodeStageVolume is called by the CO when a workload that wants to use the specified volume is placed (scheduled) on a node.
 //
 //nolint:cyclop,gocyclo
-func (n *NodeService) NodeStageVolume(_ context.Context, request *csi.NodeStageVolumeRequest) (*csi.NodeStageVolumeResponse, error) {
+func (n *NodeService) NodeStageVolume(ctx context.Context, request *csi.NodeStageVolumeRequest) (*csi.NodeStageVolumeResponse, error) {
 	klog.V(4).InfoS("NodeStageVolume: called", "args", protosanitizer.StripSecrets(request))
 
 	volumeID := request.GetVolumeId()
@@ -190,10 +190,18 @@ func (n *NodeService) NodeStageVolume(_ context.Context, request *csi.NodeStageV
 			}
 
 			key := encryption.NewKey(encryption.AnyKeyslot, []byte(passphraseKey))
-			l := luks.New(luks.AESXTSPlain64Cipher)
+
+			// Without --allow-discards dm-crypt drops TRIM, so the discard
+			// option of the disk never reaches the storage.
+			var luksOptions []luks.Option
+			if params.Discard == "on" {
+				luksOptions = append(luksOptions, luks.WithAllowDiscards())
+			}
+
+			l := luks.New(luks.AESXTSPlain64Cipher, luksOptions...)
 
 			if sb == nil {
-				if err = l.Encrypt(devicePath, key); err != nil {
+				if err = l.Encrypt(ctx, devicePath, key); err != nil {
 					klog.ErrorS(err, "NodeStageVolume: failed to encrypt device", "device", devicePath)
 
 					return nil, status.Error(codes.Internal, err.Error())
@@ -201,14 +209,14 @@ func (n *NodeService) NodeStageVolume(_ context.Context, request *csi.NodeStageV
 			}
 
 			if requiredResize {
-				if err := l.Resize(devicePath, key); err != nil {
+				if err := l.Resize(ctx, devicePath, key); err != nil {
 					klog.ErrorS(err, "NodeStageVolume: failed to resize encrypted volume", "device", devicePath)
 
 					return nil, status.Errorf(codes.Internal, "Could not resize encrypted volume %s failed with error %v", devicePath, err)
 				}
 			}
 
-			lukskDevicePath, err := l.Open(devicePath, key) //nolint:govet
+			lukskDevicePath, err := l.Open(ctx, devicePath, encryptedMappedName(devicePath), key) //nolint:govet
 			if err != nil {
 				klog.ErrorS(err, "NodeStageVolume: failed to open encrypted device", "device", devicePath)
 
@@ -245,7 +253,7 @@ func (n *NodeService) NodeStageVolume(_ context.Context, request *csi.NodeStageV
 // NodeUnstageVolume is called by the CO when a workload that was using the specified volume is being moved to a different node.
 //
 //nolint:dupl
-func (n *NodeService) NodeUnstageVolume(_ context.Context, request *csi.NodeUnstageVolumeRequest) (*csi.NodeUnstageVolumeResponse, error) {
+func (n *NodeService) NodeUnstageVolume(ctx context.Context, request *csi.NodeUnstageVolumeRequest) (*csi.NodeUnstageVolumeResponse, error) {
 	klog.V(4).InfoS("NodeUnstageVolume: called", "args", protosanitizer.StripSecrets(request))
 
 	stagingTargetPath := request.GetStagingTargetPath()
@@ -315,7 +323,7 @@ func (n *NodeService) NodeUnstageVolume(_ context.Context, request *csi.NodeUnst
 	devicePath := strings.TrimSpace(string(sourcePath))
 	if strings.HasPrefix(devicePath, "/dev/mapper/") {
 		l := luks.New(luks.AESXTSPlain64Cipher)
-		if err = l.Close(devicePath); err != nil {
+		if err = l.Close(ctx, devicePath); err != nil {
 			klog.ErrorS(err, "NodeUnstageVolume: failed to close encrypted device", "device", devicePath)
 
 			return nil, status.Errorf(codes.Internal, "Close encrypted device %s failed with error %v", devicePath, err)
@@ -504,7 +512,7 @@ func (n *NodeService) NodeGetVolumeStats(_ context.Context, request *csi.NodeGet
 }
 
 // NodeExpandVolume expand the volume
-func (n *NodeService) NodeExpandVolume(_ context.Context, request *csi.NodeExpandVolumeRequest) (*csi.NodeExpandVolumeResponse, error) {
+func (n *NodeService) NodeExpandVolume(ctx context.Context, request *csi.NodeExpandVolumeRequest) (*csi.NodeExpandVolumeResponse, error) {
 	klog.V(4).InfoS("NodeExpandVolume: called", "args", protosanitizer.StripSecrets(request))
 
 	volumeID := request.GetVolumeId()
@@ -547,7 +555,7 @@ func (n *NodeService) NodeExpandVolume(_ context.Context, request *csi.NodeExpan
 		key := encryption.NewKey(encryption.AnyKeyslot, []byte(passphraseKey))
 		l := luks.New(luks.AESXTSPlain64Cipher)
 
-		if err := l.Resize(devicePath, key); err != nil {
+		if err := l.Resize(ctx, devicePath, key); err != nil {
 			klog.ErrorS(err, "NodeExpandVolume: failed to resize encrypted volume", "device", devicePath)
 
 			return nil, status.Errorf(codes.Internal, "Could not resize encrypted volume %s failed with error %v", devicePath, err)
@@ -722,4 +730,10 @@ func maxVolumes(node *corev1.Node) int64 {
 	}
 
 	return volumes
+}
+
+// encryptedMappedName is the device-mapper name of the opened LUKS device,
+// for example sdb-encrypted for /dev/sdb.
+func encryptedMappedName(devicePath string) string {
+	return filepath.Base(devicePath) + "-encrypted"
 }
